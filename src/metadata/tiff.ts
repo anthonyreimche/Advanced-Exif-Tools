@@ -78,15 +78,24 @@ class Reader {
   }
 }
 
-/** Parse a TIFF starting at `base` inside `buf`. Returns null if not a TIFF. */
-export function parseTiff(buf: Uint8Array, base = 0): Tiff | null {
+const TIFF_MAGIC = 42;
+
+/** Header magics of TIFF-structured RAW formats that aren't TIFF on paper:
+ *  Panasonic RW2 ("IIU"), Olympus ORF ("IIRO", "IIRS"). Read-only: the writers
+ *  never take these for a TIFF they could rewrite. */
+const RAW_TIFF_MAGIC = [0x0055, 0x4f52, 0x5352];
+
+/** Parse a TIFF starting at `base` inside `buf`. Returns null if not a TIFF,
+ *  or, with `rawMagic`, a TIFF-structured RAW. */
+export function parseTiff(buf: Uint8Array, base = 0, { rawMagic = false }: { rawMagic?: boolean } = {}): Tiff | null {
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
   if (base + 8 > buf.byteLength) return null;
   const bomBE = view.getUint16(base, false);
   const little = bomBE === 0x4949;
   if (!little && bomBE !== 0x4d4d) return null;
   const r = new Reader(view, base, little);
-  if (r.u16(2) !== 42) return null;
+  const magic = r.u16(2);
+  if (magic !== TIFF_MAGIC && !(rawMagic && RAW_TIFF_MAGIC.includes(magic))) return null;
   const state = { complex: false };
   const ifd0 = readIfd(buf, r, r.u32(4), 0, state);
   if (!ifd0) return null;

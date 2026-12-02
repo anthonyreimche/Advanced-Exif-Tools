@@ -49,12 +49,13 @@ export function formToEdits(values: FormValues, touched: FormTouched): EditableM
   return edits;
 }
 
-/** A template of every field that has a value. */
-export function templateFromForm(name: string, values: Partial<FormValues>): MetadataTemplate {
+/** A template of the edited fields that have a value. A single photo's
+ *  prefilled values are its own, so they never ride along into a batch. */
+export function templateFromForm(name: string, values: Partial<FormValues>, touched: FormTouched): MetadataTemplate {
   const kept: Partial<FormValues> = {};
   for (const k of FORM_KEYS) {
     const v = values[k];
-    if (v && v.trim()) kept[k] = v;
+    if (touched[k] && v && v.trim()) kept[k] = v;
   }
   return { name: name.trim(), values: kept };
 }

@@ -6,6 +6,7 @@ import type { SafelightAPI } from "./safelight";
 import { ToolsPanel, requestTab, type PanelTab } from "./Panel";
 import { readSidecarForImport } from "./metadata/apply";
 import { EXPORT_SETTINGS, embedForExport } from "./metadata/export";
+import { settingsContribution } from "./settings";
 
 const ID = "anthonyreimche.advanced-exif-tools";
 const PANEL_ID = `${ID}.panel`;
@@ -21,10 +22,11 @@ export function activate(api: SafelightAPI): void {
   });
 
   // Core's grid menu has already selected the right-clicked photos (or kept the
-  // selection they belong to); surface the panel on the matching tab.
+  // selection they belong to); surface the panel on the matching tab. The dock
+  // only offers a toggle, so an open panel is left alone rather than closed.
   const open = (tab: PanelTab) => {
     requestTab(tab);
-    api.dock.togglePanel(PANEL_ID);
+    if (!api.dock.isPanelOpen(PANEL_ID)) api.dock.togglePanel(PANEL_ID);
   };
 
   api.registerGridMenuItem({
@@ -53,4 +55,6 @@ export function activate(api: SafelightAPI): void {
     settings: EXPORT_SETTINGS,
     process: (blob, photo, settings) => embedForExport(blob, photo, settings),
   });
+
+  api.registerSettings(settingsContribution);
 }

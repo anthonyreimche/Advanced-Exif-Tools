@@ -21,9 +21,13 @@ export interface EditableMeta {
 }
 
 /** `edits` for one photo of a batch: {tokens} in its text fields resolved for
- *  `photo` at position `index`. Keywords and copyright status stay literal. */
+ *  `photo` at position `index`, and the result trimmed. EXIF readers trim text
+ *  tags, so an edge space would make the file, its read-back check and the
+ *  catalogue disagree; a token resolving to nothing at either end leaves one.
+ *  Keywords and copyright status stay literal. */
 export function expandEdits(edits: EditableMeta, photo: CatalogPhoto, index: number): EditableMeta {
-  const expand = (s: string | undefined) => (s === undefined ? undefined : expandTokens(s, photo, index));
+  const resolve = (s: string) => expandTokens(s, photo, index).trim();
+  const expand = (s: string | undefined) => (s === undefined ? undefined : resolve(s));
   const out: EditableMeta = { ...edits };
   if (edits.artist !== undefined) out.artist = expand(edits.artist);
   if (edits.copyright !== undefined) out.copyright = expand(edits.copyright);
@@ -31,7 +35,7 @@ export function expandEdits(edits: EditableMeta, photo: CatalogPhoto, index: num
   if (edits.iptc) {
     const iptc: IptcValues = {};
     for (const [key, value] of Object.entries(edits.iptc) as [keyof IptcValues, string][]) {
-      iptc[key] = key === "copyrightStatus" ? value : expandTokens(value, photo, index);
+      iptc[key] = key === "copyrightStatus" ? value : resolve(value);
     }
     out.iptc = iptc;
   }
@@ -56,6 +60,31 @@ export function formatExifDate(d: Date): string {
   );
 }
 
+const DATE_INPUT = /^(\d{4})\D(\d{1,2})\D(\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?$/;
+
+/** Why a typed capture time can't be written, or null when it can (or is blank). */
+export function dateInputError(s: string): string | null {
+  if (s.trim() === "" || toExifDate(s) !== null) return null;
+  return DATE_INPUT.test(s.trim())
+    ? "That date or time doesn't exist. Check the month, day, hours, minutes and seconds."
+    : "Use the form YYYY:MM:DD HH:MM:SS.";
+}
+
+/** A typed capture time in the EXIF, ISO or datetime-local form, as EXIF
+ *  "YYYY:MM:DD HH:MM:SS"; null unless every part is a real calendar value.
+ *  Checked in UTC, where no wall-clock time is skipped by a daylight-saving
+ *  change: `new Date` alone rolls month 13 or 30 February into a later date. */
+export function toExifDate(s: string): string | null {
+  const m = s.trim().match(DATE_INPUT);
+  if (!m) return null;
+  const [y, mo, d, h, mi, se] = [+m[1], +m[2], +m[3], +m[4], +m[5], m[6] ? +m[6] : 0];
+  const dt = new Date(Date.UTC(y, mo - 1, d, h, mi, se));
+  const exact =
+    dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d &&
+    dt.getUTCHours() === h && dt.getUTCMinutes() === mi && dt.getUTCSeconds() === se;
+  return exact ? `${y}:${pad2(mo)}:${pad2(d)} ${pad2(h)}:${pad2(mi)}:${pad2(se)}` : null;
+}
+
 /** Parse EXIF "YYYY:MM:DD HH:MM:SS" to a Date, or null. */
 export function parseExifDate(s: string | undefined): Date | null {
   if (!s) return null;
@@ -76,6 +105,33 @@ export function resolveDate(op: DateOp, photo: CatalogPhoto): string | null {
   return formatExifDate(new Date(base.getTime() + op.seconds * 1000));
 }
 
+/** A number field's allowed range. Core's NumberInput passes a typed value
+ *  on whatever its min and max say, so the panel checks it against this. */
+export interface NumberRange {
+  label: string;
+  min: number;
+  max: number;
+}
+
+export const LATITUDE: NumberRange = { label: "Latitude", min: 0, max: 90 };
+export const LONGITUDE: NumberRange = { label: "Longitude", min: 0, max: 180 };
+export const SHIFT_HOURS: NumberRange = { label: "Hours", min: 0, max: 72 };
+export const SHIFT_MINUTES: NumberRange = { label: "Minutes", min: 0, max: 59 };
+
+/** A message for each value outside its range. */
+export function rangeErrors(fields: [NumberRange, number][]): string[] {
+  return fields
+    .filter(([r, v]) => !(v >= r.min && v <= r.max))
+    .map(([r]) => `${r.label} must be between ${r.min} and ${r.max}.`);
+}
+
+/** Why `edits` can't be written as coordinates, or null when they can. */
+export function coordinateError(edits: EditableMeta): string | null {
+  if (edits.gpsLat === undefined && edits.gpsLon === undefined) return null;
+  const signed = (r: NumberRange): NumberRange => ({ ...r, min: -r.max });
+  return rangeErrors([[signed(LATITUDE), edits.gpsLat ?? NaN], [signed(LONGITUDE), edits.gpsLon ?? NaN]])[0] ?? null;
+}
+
 /** Decimal degrees → [deg, min, sec] rationals + hemisphere ref char. */
 export function decimalToDms(
   value: number,
@@ -83,18 +139,15 @@ export function decimalToDms(
   negative: string,
 ): { pairs: [number, number][]; ref: string } {
   const ref = value < 0 ? negative : positive;
-  const abs = Math.abs(value);
-  const deg = Math.floor(abs);
-  const minFloat = (abs - deg) * 60;
-  const min = Math.floor(minFloat);
-  const sec = (minFloat - min) * 60;
-  // Seconds kept to 1/1000" precision — plenty for photo geotags.
+  // Rounded once, in whole 1/1000" (plenty for photo geotags), so a carry lands
+  // in the minutes and degrees instead of leaving 60 seconds.
+  const milli = Math.round(Math.abs(value) * 3_600_000);
   return {
     ref,
     pairs: [
-      [deg, 1],
-      [min, 1],
-      [Math.round(sec * 1000), 1000],
+      [Math.floor(milli / 3_600_000), 1],
+      [Math.floor((milli % 3_600_000) / 60_000), 1],
+      [milli % 60_000, 1000],
     ],
   };
 }

@@ -8,18 +8,18 @@ import {
 import { getExifTiff, writeExifIntoJpeg } from "../src/metadata/jpeg";
 import { upsertXmp, readXmp, sidecarName, legacySidecarName, isOwnPacket } from "../src/metadata/xmp";
 import { writeSidecar, readSidecarForImport, applyMetadata } from "../src/metadata/apply";
-import { readAllTags } from "../src/metadata/exif-read";
+import { readAllTags, tagName, type DumpEntry } from "../src/metadata/exif-read";
 import {
   planRename, renderTemplate, templateUsesSubsec,
   DEFAULT_OPTIONS, type RenamePlan,
 } from "../src/rename/engine";
 import { applyRename } from "../src/rename/apply";
-import { extractSubsec } from "../src/rename/subsec";
+import { extractSubsec, harvestSubsec } from "../src/rename/subsec";
 import { IPTC_FIELDS, buildIim, parseIim, type IptcValues } from "../src/metadata/iptc";
 import { embedIptcInJpeg, readEmbeddedMeta } from "../src/metadata/jpeg";
 import { readIptc } from "../src/metadata/apply";
 import { embedForExport } from "../src/metadata/export";
-import { expandEdits } from "../src/metadata/model";
+import { expandEdits, toExifDate, decimalToDms } from "../src/metadata/model";
 import {
   emptyForm, formToEdits, templateFromForm, applyTemplate, upsertTemplate, removeTemplate,
   type FormTouched,
@@ -29,9 +29,9 @@ import { renderName, renderFolder, expandName, unknownTokens, NAME_TOKENS } from
 import { initRuntime } from "../src/rt";
 import { activate } from "../src/index";
 import { RenameTab } from "../src/rename/RenameTab";
-import { MetadataTab } from "../src/metadata/MetadataTab";
-import { Notice } from "../src/ui";
-import type { CatalogPhoto, RenamePhotoResult, SafelightAPI } from "../src/safelight";
+import { MetadataTab, TagDump, segmentsFit, nameWords } from "../src/metadata/MetadataTab";
+import { ToolsPanel } from "../src/Panel";
+import type { CatalogPhoto, NoticeOptions, RenamePhotoResult, SafelightAPI } from "../src/safelight";
 
 /** Core's real naming engine, as the host hands it to an extension. */
 const coreNaming = { tokens: NAME_TOKENS, render: renderName, renderFolder, expand: expandName, unknownTokens };
@@ -63,10 +63,11 @@ const fakeReact = {
   useMemo: <T,>(fn: () => T) => fn(),
   useRef: <T,>(current: T) => ({ current }),
   useEffect: () => undefined,
+  useLayoutEffect: () => undefined,
   Fragment: "fragment",
 };
 
-const TOKENS = { rating: "T:rating", labelRed: "T:red", labelGreen: "T:green", textSecondary: "T:secondary", textMuted: "T:muted", textPrimary: "T:primary", fontMono: "T:mono" };
+const TOKENS = { rating: "T:rating", labelRed: "T:red", labelGreen: "T:green", textSecondary: "T:secondary", textMuted: "T:muted", textPrimary: "T:primary", fontMono: "T:mono", textXs: "T:xs", headingCase: "T:case", headingTracking: "T:tracking", surface2: "T:s2", borderSubtle: "T:border" };
 
 /** Every string drawn as text, and every title, in the tree. */
 function drawnText(node: unknown, out: { text: string[]; titles: string[] } = { text: [], titles: [] }) {
@@ -81,28 +82,183 @@ function drawnText(node: unknown, out: { text: string[]; titles: string[] } = { 
   return out;
 }
 
-function panelHost(targets: CatalogPhoto[]) {
+/** Every drawn element the predicate picks, depth first. */
+function findDrawn(node: unknown, pick: (d: Drawn) => boolean, out: Drawn[] = []): Drawn[] {
+  if (Array.isArray(node)) for (const n of node) findDrawn(n, pick, out);
+  else if (node && typeof node === "object" && "children" in node) {
+    const d = node as Drawn;
+    if (pick(d)) out.push(d);
+    findDrawn(d.children, pick, out);
+  }
+  return out;
+}
+
+interface NoticeCall {
+  kind: "open" | "update";
+  notice: Partial<NoticeOptions>;
+}
+
+const KIT = { Button: "Button", Field: "Field", TextInput: "TextInput", TextArea: "TextArea", Select: "Select", SegmentedControl: "SegmentedControl", LoadingDots: "LoadingDots", ProgressBar: "ProgressBar", Text: "Text", Callout: "Callout", Toggle: "Toggle", NumberInput: "NumberInput", Row: "Row", Stack: "Stack", Section: "Section" };
+
+function panelHost(
+  targets: CatalogPhoto[],
+  {
+    template = "{name}_{seq}",
+    renamePhoto = async (_id: string, base: string): Promise<RenamePhotoResult> => ({ ok: true, filename: `${base}.JPG` }),
+    react = fakeReact,
+    panelOpen = false,
+  }: {
+    template?: string;
+    renamePhoto?: (id: string, base: string) => Promise<RenamePhotoResult>;
+    react?: unknown;
+    panelOpen?: boolean;
+  } = {},
+) {
   const writes: unknown[] = [];
   const toggled: string[] = [];
   const menus: { onClick(ids: string[]): void }[] = [];
-  const settings = new Map<string, unknown>([["rename.options", { ...DEFAULT_OPTIONS, template: "{name}_{seq}" }]]);
+  const notices: NoticeCall[] = [];
+  const settingsSections: { fields: { key: string; type: string; default: unknown; options?: { value: string }[] }[] }[] = [];
+  const settings = new Map<string, unknown>([["rename.options", { ...DEFAULT_OPTIONS, template }]]);
+  const catalog = {
+    photos: targets,
+    async relocatePhotos(updated: CatalogPhoto[]) {
+      const byId = new Map(updated.map((p) => [p.id, p] as const));
+      catalog.photos = catalog.photos.map((p) => byId.get(p.id) ?? p);
+    },
+  };
   const api = {
-    react: fakeReact,
+    react,
     naming: coreNaming,
-    ui: { tokens: TOKENS },
+    ui: {
+      tokens: TOKENS,
+      ...KIT,
+      useDelayedFlag: (active: boolean) => active,
+      notify: (notice: NoticeOptions) => {
+        notices.push({ kind: "open", notice });
+        return {
+          update: (next: Partial<NoticeOptions>) => void notices.push({ kind: "update", notice: next }),
+          close: () => undefined,
+        };
+      },
+    },
     settings: {
       get: <T,>(k: string, fb: T): T => (settings.has(k) ? (settings.get(k) as T) : fb),
       set: (k: string, v: unknown) => void settings.set(k, v),
+      onChange: () => () => undefined,
     },
-    stores: { useCatalogStore: { setState: (s: unknown) => void writes.push(s) } },
-    catalog: { useTargetPhotos: () => targets },
-    dock: { togglePanel: (id: string) => void toggled.push(id) },
+    stores: { useCatalogStore: { setState: (s: unknown) => void writes.push(s), getState: () => catalog } },
+    catalog: { useTargetPhotos: () => targets, renamePhoto },
+    dock: { togglePanel: (id: string) => void toggled.push(id), isPanelOpen: () => panelOpen },
     registerPanel: () => undefined,
     registerGridMenuItem: (c: { onClick(ids: string[]): void }) => void menus.push(c),
     registerCatalogHooks: () => undefined,
     registerExportProcessor: () => undefined,
+    registerSettings: (c: (typeof settingsSections)[number]) => void settingsSections.push(c),
   };
-  return { api: api as unknown as SafelightAPI, writes, toggled, menus };
+  return { api: api as unknown as SafelightAPI, writes, toggled, menus, notices, settingsSections };
+}
+
+function applyButton(tree: unknown): Drawn {
+  return findDrawn(tree, (d) => d.type === "Button" && d.props?.variant === "primary")[0];
+}
+
+function lastNotice(notices: NoticeCall[]): Partial<NoticeOptions> | undefined {
+  return notices[notices.length - 1]?.notice;
+}
+
+async function testPanelNotices(): Promise<void> {
+  console.log("Panel runs report through core's notices:");
+  const two = () => [fakePhoto({ id: "n1", filename: "a.JPG" }), fakePhoto({ id: "n2", filename: "b.JPG" })];
+  const press = (tree: unknown) => (applyButton(tree).props!.onClick as () => Promise<void>)();
+
+  let host = panelHost(two());
+  initRuntime(host.api);
+  await press(RenameTab());
+  let last = lastNotice(host.notices);
+  ok("rename opens a progress notice",
+    host.notices[0]?.kind === "open" && host.notices[0].notice.progress === 0 && host.notices[0].notice.message === "Renaming",
+    JSON.stringify(host.notices));
+  ok("rename progress updates the notice", host.notices.some((n) => n.kind === "update" && typeof n.notice.progress === "number"));
+  ok("rename success is a success notice",
+    last?.tone === "success" && last.message === "Renamed 2." && last.progress === null, JSON.stringify(last));
+
+  host = panelHost(two(), { renamePhoto: async () => ({ ok: false, reason: "Name taken." }) });
+  initRuntime(host.api);
+  await press(RenameTab());
+  last = lastNotice(host.notices);
+  ok("rename failures are a warning notice",
+    last?.tone === "warning" && String(last.message).includes("failed 2: Name taken.; Name taken."), JSON.stringify(last));
+
+  host = panelHost(two(), { renamePhoto: async () => { throw new Error("Disk gone"); } });
+  initRuntime(host.api);
+  await press(RenameTab()).catch(() => undefined);
+  last = lastNotice(host.notices);
+  ok("a rename that throws is an error notice",
+    last?.tone === "error" && last.message === "Disk gone" && last.progress === null, JSON.stringify(last));
+
+  const tifs = [
+    fakePhoto({ id: "t1", filename: "a.tif", fileHandle: fakeFile(datedTiff("2026:07:16 09:30:00")).handle, directoryHandle: fakeDir() }),
+    fakePhoto({ id: "t2", filename: "b.tif", fileHandle: fakeFile(datedTiff("2026:07:16 09:30:00")).handle, directoryHandle: fakeDir() }),
+  ];
+  const m = mountHost(MetadataTab);
+  host = panelHost(tifs, { react: m.react });
+  initRuntime(host.api);
+  let tree = m.render();
+  (findDrawn(fieldNamed(tree, "Creator"), (d) => d.type === "TextInput")[0].props!.onChange as (v: string) => void)("Kim");
+  tree = m.render();
+  await press(tree);
+  last = lastNotice(host.notices);
+  ok("metadata opens a progress notice",
+    host.notices[0]?.notice.message === "Writing metadata" && host.notices[0].notice.progress === 0, JSON.stringify(host.notices));
+  ok("metadata success is a success notice",
+    last?.tone === "success" && last.message === "Wrote 2 in place." && last.progress === null, JSON.stringify(last));
+
+  host = panelHost(two());
+  initRuntime(host.api);
+  await press(MetadataTab());
+  last = lastNotice(host.notices);
+  ok("an Apply that changes nothing says so", last?.tone === "warning" && !String(last.message).includes("in place"), JSON.stringify(last));
+
+  ok("no run progress bar in the panels", findDrawn([RenameTab(), MetadataTab()], (d) => d.type === "ProgressBar").length === 0);
+}
+
+function testPanelKit(): void {
+  console.log("Panel controls from the kit:");
+  const two = [fakePhoto({ id: "k1", filename: "a.JPG" }), fakePhoto({ id: "k2", filename: "b.JPG" })];
+  initRuntime(panelHost(two).api);
+  const rename = RenameTab();
+  const chips = findDrawn(rename, (d) => d.type === "Button" && d.props?.variant === "secondary");
+  ok("token chips are small secondary kit buttons",
+    chips.length === NAME_TOKENS.reduce((n, g) => n + g.tokens.length, 0) && chips.every((c) => c.props?.size === "sm" && c.props.style === undefined));
+  ok("no hand-rolled buttons", findDrawn(rename, (d) => d.type === "button").length === 0);
+  const groups = findDrawn(rename, (d) => d.type === "Field").map((d) => d.props?.label);
+  ok("token groups are kit fields", NAME_TOKENS.every((g) => groups.includes(g.group)), JSON.stringify(groups));
+  const template = findDrawn(rename, (d) => d.type === "TextInput" && d.props?.placeholder === "{name}_{seq}")[0];
+  ok("template tooltip sits on the input",
+    String(template?.props?.title).includes("Anything else is kept as typed") && template?.props?.style === undefined);
+  const caseOpts = findDrawn(rename, (d) => d.type === "SegmentedControl")
+    .map((d) => d.props?.options as { value: string; title?: string }[])
+    .find((o) => o.some((x) => x.value === "asis"));
+  ok("case glyphs carry tooltips", caseOpts?.every((o) => !!o.title) === true, JSON.stringify(caseOpts));
+
+  const meta = MetadataTab();
+  ok("metadata tooltips sit on the controls, not wrapper divs",
+    findDrawn(meta, (d) => d.type === "div" && typeof d.props?.title === "string").length === 0);
+  const titled = (type: string, tip: string) => findDrawn(meta, (d) => d.type === type && String(d.props?.title).includes(tip)).length;
+  ok("creator, copyright and caption take the token tooltip",
+    titled("TextInput", "take the rename tokens") >= 2 && titled("TextArea", "take the rename tokens") >= 1);
+  ok("keywords take their own tooltip", titled("TextArea", "Comma-separated") === 1);
+  ok("IPTC inputs take the sidecar tooltip", titled("TextInput", "Kept in the .xmp sidecar") + titled("TextArea", "Kept in the .xmp sidecar") > 0);
+  ok("templates select takes its tooltip", titled("Select", "A template fills in its fields") === 1);
+  ok("capture time input carries no inline font", findDrawn(meta, (d) => d.type === "TextInput" && d.props?.style !== undefined).length === 0);
+
+  const reading = findDrawn(meta, (d) => d.type === "LoadingDots").map((d) => d.props?.label);
+  ok("inspector wait shows loading dots", reading.includes("Reading"), JSON.stringify(reading));
+
+  initRuntime(panelHost([fakePhoto({ id: "s1", filename: "s.JPG" })], { template: "{name}.{subsec}" }).api);
+  const subsec = findDrawn(RenameTab(), (d) => d.type === "LoadingDots").map((d) => d.props?.label);
+  ok("subsecond wait shows loading dots", subsec.includes("Reading subsecond timestamps"), JSON.stringify(subsec));
 }
 
 function testPanelSeams(): void {
@@ -130,8 +286,53 @@ function testPanelSeams(): void {
   initRuntime(panelHost([]).api);
   ok("no target photos is said in the panel", drawnText(RenameTab()).text.includes("Select one or more photos in the grid."));
 
-  const edge = (tone: "warn" | "danger" | "ok") => String((Notice({ tone, children: "x" }) as unknown as Drawn).props?.style && ((Notice({ tone, children: "x" }) as unknown as Drawn).props!.style as { borderLeft: string }).borderLeft);
-  ok("notices take the theme's rating, red and green", edge("warn").includes("T:rating") && edge("danger").includes("T:red") && edge("ok").includes("T:green"));
+}
+
+/** Every drawn element whose inline style sets the type itself. */
+function inlineType(tree: unknown): Drawn[] {
+  return findDrawn(tree, (d) => {
+    const st = d.props?.style as Record<string, unknown> | undefined;
+    return !!st && ("fontSize" in st || "fontFamily" in st);
+  });
+}
+
+function testPanelText(): void {
+  console.log("Panel text from the kit:");
+  initRuntime(panelHost([]).api);
+  const empty = findDrawn(RenameTab(), (d) => d.type === "Text" && drawnText(d).text.includes("Select one or more photos in the grid."));
+  ok("status lines are muted kit text", empty.length === 1 && empty[0].props?.tone === "muted", JSON.stringify(empty));
+
+  const two = [fakePhoto({ id: "c1", filename: "a.JPG" }), fakePhoto({ id: "c2", filename: "b.JPG" })];
+  initRuntime(panelHost(two, { template: "same{bogus}" }).api);
+  const rename = RenameTab();
+  const tones = findDrawn(rename, (d) => d.type === "Callout").map((d) => d.props?.tone);
+  ok("validation notes are kit callouts in core's tones",
+    tones.includes("warning") && tones.includes("error"), JSON.stringify(tones));
+  ok("no element sets its own font in the rename tab", inlineType(rename).length === 0, JSON.stringify(inlineType(rename).map((d) => d.props?.style)));
+
+  initRuntime(panelHost(two).api);
+  const preview = findDrawn(RenameTab(), (d) => d.type === "Text" && d.props?.truncate === true);
+  ok("old preview names are truncating kit text", preview.length === 2 && preview.every((d) => d.props?.tone === "muted"), String(preview.length));
+  const many = Array.from({ length: 10 }, (_, i) => fakePhoto({ id: `m${i}`, filename: `m${i}.JPG` }));
+  initRuntime(panelHost(many).api);
+  const list = previewList(RenameTab());
+  const ls = list?.props?.style as Record<string, unknown> | undefined;
+  const more = list ? findDrawn(list, (d) => d.type === "Text" && drawnText(d).text.join("").includes("more")) : [];
+  ok("preview lines stack as blocks, so no line takes the panel's base size",
+    ls?.display === "flex" && ls.flexDirection === "column" && more.length === 1, JSON.stringify(ls));
+  ok("no element sets its own font in the metadata tab", inlineType(MetadataTab()).length === 0);
+
+  const dump = TagDump({ rows: [{ ifd: "IFD0", tag: 271, name: "Make", value: "Sony" }] });
+  ok("inspector rows set no font of their own", inlineType(dump).length === 0, JSON.stringify(inlineType(dump).map((d) => d.props?.style)));
+  const header = findDrawn(dump, (d) => d.type === "Text" && d.props?.size === "xs")[0];
+  ok("inspector group header is small secondary kit text", header?.props?.tone === "secondary" && drawnText(header).text.includes("IFD0"));
+  const headerBox = findDrawn(dump, (d) => (d.props?.style as Record<string, unknown> | undefined)?.position === "sticky")[0];
+  const hs = headerBox?.props?.style as Record<string, unknown> | undefined;
+  const caseSpan = findDrawn(header, (d) => d.type === "span")[0]?.props?.style as Record<string, unknown> | undefined;
+  ok("inspector group header follows core's heading case", caseSpan?.textTransform === "T:case" && caseSpan?.letterSpacing === "T:tracking", JSON.stringify(caseSpan));
+  ok("inspector group header holds its text as a block, so it keeps the header's height", hs?.display === "flex", JSON.stringify(hs));
+  const cells = findDrawn(dump, (d) => d.type === "Text" && d.props?.size === undefined).map((d) => d.props?.tone);
+  ok("inspector rows are muted names over secondary values, as in the Info panel", cells.includes("muted") && cells.includes("secondary"), JSON.stringify(cells));
 }
 
 // ── build a minimal little-endian TIFF with a 4-byte "pixel" strip ───────────
@@ -538,7 +739,7 @@ function fakeFile(initial: Uint8Array, beforeClose?: () => void) {
   const state = { bytes: initial, writes: 0 };
   const handle = {
     async getFile() {
-      return { arrayBuffer: async () => state.bytes.slice().buffer };
+      return new Blob([state.bytes.slice()]);
     },
     async createWritable() {
       let written = new Uint8Array(0);
@@ -950,7 +1151,8 @@ function testCaptionTokens(): void {
 function testTemplates(): void {
   console.log("Metadata templates:");
   const values = { ...emptyForm(), copyright: "© AR", credit: "Wire", city: "", headline: "  " };
-  const tpl = templateFromForm("Wire", values);
+  const touchedAll: FormTouched = { copyright: true, credit: true, city: true, headline: true };
+  const tpl = templateFromForm("Wire", values, touchedAll);
   ok("template keeps filled fields", tpl.values.copyright === "© AR" && tpl.values.credit === "Wire");
   ok("template drops empty fields", !("city" in tpl.values) && !("headline" in tpl.values));
   const applied = applyTemplate({ ...emptyForm(), artist: "Kim" }, {}, tpl);
@@ -966,8 +1168,8 @@ function testTemplates(): void {
   const kw = formToEdits({ ...emptyForm(), keywords: "a, b,\na" }, { keywords: true });
   ok("keywords parsed and de-duplicated", JSON.stringify(kw.keywords) === '["a","b"]');
   let list = upsertTemplate([], tpl);
-  list = upsertTemplate(list, templateFromForm("Agency", values));
-  list = upsertTemplate(list, templateFromForm("wire", { ...emptyForm(), source: "S" }));
+  list = upsertTemplate(list, templateFromForm("Agency", values, touchedAll));
+  list = upsertTemplate(list, templateFromForm("wire", { ...emptyForm(), source: "S" }, { source: true }));
   ok("same name (any case) replaces", list.length === 2 && list.find((t) => t.name === "wire")?.values.source === "S");
   ok("sorted by name", list.map((t) => t.name).join() === "Agency,wire");
   ok("remove by name", removeTemplate(list, "Agency").map((t) => t.name).join() === "wire");
@@ -1061,6 +1263,1034 @@ async function testExportEmbed(): Promise<void> {
   ok("nothing to embed passes through", (await embedForExport(blob, bare, { embed: true, keywords: true })) === blob);
 }
 
+// ── fixes from the 2026-11-30 real-app test ──────────────────────────────────
+
+/** A React stand-in that keeps hook state between renders and runs effects
+ *  whose deps changed, so a panel can be driven through several renders. */
+function mountHost(component: () => unknown) {
+  const slots: unknown[] = [];
+  const effects: ({ deps?: unknown[]; cleanup?: () => void } | undefined)[] = [];
+  let cursor = 0;
+  let pending: (() => void)[] = [];
+  const effect = (fn: () => unknown, deps?: unknown[]) => {
+    const k = cursor++;
+    const prev = effects[k];
+    const changed = !prev || !deps || !prev.deps || deps.length !== prev.deps.length || deps.some((d, j) => !Object.is(d, prev.deps![j]));
+    if (!changed) return;
+    pending.push(() => {
+      prev?.cleanup?.();
+      const cleanup = fn();
+      effects[k] = { deps, cleanup: typeof cleanup === "function" ? (cleanup as () => void) : undefined };
+    });
+  };
+  const react = {
+    createElement: fakeReact.createElement,
+    Fragment: "fragment",
+    useState<T>(init: T | (() => T)) {
+      const k = cursor++;
+      if (!(k in slots)) slots[k] = typeof init === "function" ? (init as () => T)() : init;
+      const set = (v: T | ((prev: T) => T)) => {
+        slots[k] = typeof v === "function" ? (v as (prev: T) => T)(slots[k] as T) : v;
+      };
+      return [slots[k] as T, set] as const;
+    },
+    useRef<T>(current: T) {
+      const k = cursor++;
+      if (!(k in slots)) slots[k] = { current };
+      return slots[k] as { current: T };
+    },
+    useMemo<T>(fn: () => T) {
+      cursor++;
+      return fn();
+    },
+    useEffect: effect,
+    useLayoutEffect: effect,
+  };
+  return {
+    react,
+    render(beforeEffects?: (tree: unknown) => void): unknown {
+      cursor = 0;
+      pending = [];
+      const tree = component();
+      beforeEffects?.(tree);
+      for (const run of pending) run();
+      return tree;
+    },
+  };
+}
+
+const settle = () => new Promise((r) => setTimeout(r, 20));
+
+function inputByPlaceholder(tree: unknown, placeholder: string): Drawn | undefined {
+  return findDrawn(tree, (d) => d.type === "TextInput" && d.props?.placeholder === placeholder)[0];
+}
+
+function segmentedWith(tree: unknown, value: string): Drawn | undefined {
+  return findDrawn(tree, (d) => d.type === "SegmentedControl" && (d.props?.options as { value: string }[] | undefined)?.some((o) => o.value === value) === true)[0];
+}
+
+function fieldNamed(tree: unknown, label: string): Drawn | undefined {
+  return findDrawn(tree, (d) => d.type === "Field" && d.props?.label === label)[0];
+}
+
+/** The measuring copy behind the IPTC group picker. */
+function hiddenCopy(tree: unknown): Drawn | undefined {
+  return findDrawn(tree, (d) => d.props?.["aria-hidden"] === true && (d.props?.style as Record<string, unknown> | undefined)?.visibility === "hidden")[0];
+}
+
+/** The rename preview's list: the column holding the "old → new" rows. */
+function previewList(tree: unknown): Drawn | undefined {
+  return findDrawn(tree, (d) => d.type === "div" && (d.props?.style as Record<string, unknown> | undefined)?.flexDirection === "column" &&
+    findDrawn(d.children, (x) => x.type === "Text" && drawnText(x).text.includes("→")).length > 0)[0];
+}
+
+function testGridMenuShowsPanel(): void {
+  console.log("Grid menu shows the panel:");
+  const two = [fakePhoto({ id: "1", filename: "a.JPG" }), fakePhoto({ id: "2", filename: "b.JPG" })];
+  const open = panelHost(two, { panelOpen: true });
+  activate(open.api);
+  open.menus[1].onClick(["1"]);
+  open.menus[0].onClick(["1"]);
+  ok("an open panel stays open", open.toggled.length === 0, JSON.stringify(open.toggled));
+  const shut = panelHost(two, { panelOpen: false });
+  activate(shut.api);
+  shut.menus[1].onClick(["1"]);
+  ok("a closed panel is opened", shut.toggled.length === 1);
+}
+
+function testExifDateInput(): void {
+  console.log("Capture time input:");
+  ok("EXIF form accepted", toExifDate("2026:07:16 09:30:00") === "2026:07:16 09:30:00");
+  ok("ISO form accepted", toExifDate("2026-07-16T09:30") === "2026:07:16 09:30:00");
+  ok("leap day accepted", toExifDate("2024:02:29 23:59:59") === "2024:02:29 23:59:59");
+  ok("month 13 refused", toExifDate("2026-13-45 99:99") === null);
+  ok("30 February refused", toExifDate("2026:02:30 10:00:00") === null);
+  ok("29 February in a common year refused", toExifDate("2026:02:29 10:00:00") === null);
+  ok("hour 24 refused", toExifDate("2026:07:16 24:00:00") === null);
+  ok("minute 60 refused", toExifDate("2026:07:16 10:60:00") === null);
+  ok("second 60 refused", toExifDate("2026:07:16 10:00:60") === null);
+}
+
+/** A TIFF file whose IFD0 carries DateTime and an Exif DateTimeOriginal. */
+function datedTiff(when: string): Uint8Array {
+  const tiff = parseTiff(buildTiff(), 0)!;
+  setAscii(tiff.ifd0, 0x0132, when);
+  setAscii(ensureExif(tiff), 0x9003, when);
+  return serializeTiff(tiff);
+}
+
+function dumpRows(tree: unknown): DumpEntry[] {
+  return (findDrawn(tree, (d) => d.type === TagDump)[0]?.props?.rows as DumpEntry[] | undefined) ?? [];
+}
+
+async function testMetadataPanelFlow(): Promise<void> {
+  console.log("Metadata panel, driven:");
+  const file = fakeFile(datedTiff("2026:07:16 09:30:00"));
+  const photo = fakePhoto({ id: "g1", filename: "gradient.tif", fileHandle: file.handle, directoryHandle: fakeDir(), exif: { dateTimeOriginal: "2026:07:16 09:30:00" } });
+  const m = mountHost(MetadataTab);
+  const host = panelHost([photo], { react: m.react });
+  initRuntime(host.api);
+  m.render();
+  await settle();
+  let tree = m.render();
+  const before = dumpRows(tree).find((r) => r.name === "DateTimeOriginal")?.value;
+  ok("inspector reads the file", before === "2026:07:16 09:30:00", String(before));
+
+  (segmentedWith(tree, "set")!.props!.onChange as (v: string) => void)("set");
+  tree = m.render();
+  (inputByPlaceholder(tree, "YYYY:MM:DD HH:MM:SS")!.props!.onChange as (v: string) => void)("2026-13-45 99:99");
+  tree = m.render();
+  const dateError = (t: unknown) => findDrawn(t, (d) => d.type === "Callout" && d.props?.tone === "error").map((e) => drawnText(e).text.join(""));
+  let errors = dateError(tree);
+  ok("an impossible date says it doesn't exist, not to use the form", errors.length === 1 && errors[0].includes("doesn't exist") && !errors[0].includes("Use the form"), JSON.stringify(errors));
+  ok("an impossible date keeps Apply off", applyButton(tree).props?.disabled === true);
+  (inputByPlaceholder(tree, "YYYY:MM:DD HH:MM:SS")!.props!.onChange as (v: string) => void)("2026:02:30 10:00:00");
+  tree = m.render();
+  errors = dateError(tree);
+  ok("30 February says it doesn't exist", errors.length === 1 && errors[0].includes("doesn't exist"), JSON.stringify(errors));
+  (inputByPlaceholder(tree, "YYYY:MM:DD HH:MM:SS")!.props!.onChange as (v: string) => void)("next Tuesday");
+  tree = m.render();
+  errors = dateError(tree);
+  ok("text not in the form still shows the form callout", errors.length === 1 && errors[0].includes("Use the form YYYY:MM:DD HH:MM:SS"), JSON.stringify(errors));
+  ok("…and keeps Apply off", applyButton(tree).props?.disabled === true);
+
+  (inputByPlaceholder(tree, "YYYY:MM:DD HH:MM:SS")!.props!.onChange as (v: string) => void)("2027:02:18 04:39:00");
+  tree = m.render();
+  ok("a real date turns Apply on", applyButton(tree).props?.disabled === false);
+  await (applyButton(tree).props!.onClick as () => Promise<void>)();
+  m.render();
+  await settle();
+  tree = m.render();
+  const t = parseTiff(file.state.bytes, 0);
+  ok("the date was written", getAscii(t?.ifd0.exif, 0x9003) === "2027:02:18 04:39:00");
+  const after = dumpRows(tree).find((r) => r.name === "DateTimeOriginal")?.value;
+  ok("inspector re-reads after Apply", after === "2027:02:18 04:39:00", String(after));
+
+  const raws = [
+    fakePhoto({ id: "r1", filename: "A.ARW", directoryHandle: fakeDir() }),
+    fakePhoto({ id: "r2", filename: "B.ARW", directoryHandle: fakeDir() }),
+  ];
+  const m2 = mountHost(MetadataTab);
+  const host2 = panelHost(raws, { react: m2.react });
+  initRuntime(host2.api);
+  let tree2 = m2.render();
+  (findDrawn(fieldNamed(tree2, "Creator"), (d) => d.type === "TextInput")[0].props!.onChange as (v: string) => void)("Kim");
+  tree2 = m2.render();
+  await (applyButton(tree2).props!.onClick as () => Promise<void>)();
+  const msg = lastNotice(host2.notices)?.message;
+  ok("an all-RAW batch reports only the sidecars", msg === "Wrote 2 to sidecar.", String(msg));
+
+  (findDrawn(fieldNamed(tree2, "GPS"), (d) => d.type === "Toggle")[0].props!.onChange as (v: boolean) => void)(true);
+  (segmentedWith(tree2, "shift")!.props!.onChange as (v: string) => void)("shift");
+  tree2 = m2.render();
+  const rowHolding = (label: string) =>
+    findDrawn(tree2, (d) => d.type === "Row" && findDrawn(d.children, (x) => x.type === "Field" && x.props?.label === label).length > 0)[0];
+  ok("GPS inputs wrap in a narrow panel", rowHolding("Latitude")?.props?.wrap === true);
+  ok("shift inputs wrap in a narrow panel", rowHolding("Hours")?.props?.wrap === true);
+}
+
+function testIptcGroupPicker(): void {
+  console.log("IPTC group picker:");
+  const m = mountHost(MetadataTab);
+  initRuntime(panelHost([fakePhoto({ id: "p1", filename: "A.ARW", directoryHandle: fakeDir() })], { react: m.react }).api);
+  let tree = m.render();
+  const iptc = () => fieldNamed(tree, "IPTC");
+  const visible = (t: unknown) => findDrawn(t, (d) => d.type === "SegmentedControl" && !findDrawn(hiddenCopy(t), (x) => x === d).length)
+    .find((d) => (d.props?.options as { value: string }[]).some((o) => o.value === "content"));
+  ok("a wide panel shows the segmented groups", !!visible(iptc()));
+  ok("a hidden copy measures the groups", !!segmentedWith(hiddenCopy(iptc()), "content"));
+
+  (findDrawn(fieldNamed(tree, "Headline"), (x) => x.type === "TextInput")[0].props!.onChange as (v: string) => void)("H");
+  tree = m.render();
+  const content = (visible(iptc())!.props!.options as { value: string; label: unknown }[]).find((o) => o.value === "content")!;
+  ok("an edited group's marker is not part of its label text", typeof content.label !== "string", JSON.stringify(content.label));
+  ok("an edited group keeps its plain label", drawnText(content.label).text[0] === "Content", JSON.stringify(drawnText(content.label).text));
+
+  ok("segments fit when nothing overflows", segmentsFit({ scrollWidth: 276, clientWidth: 276, clientHeight: 24 }, { clientHeight: 24 }));
+  ok("segments overflowing the row don't fit", !segmentsFit({ scrollWidth: 246, clientWidth: 176, clientHeight: 24 }, { clientHeight: 24 }));
+  ok("segments wrapping to two lines don't fit", !segmentsFit({ scrollWidth: 176, clientWidth: 176, clientHeight: 38 }, { clientHeight: 24 }));
+
+  const narrow = { scrollWidth: 246, clientWidth: 176, clientHeight: 24 };
+  const single = { clientHeight: 24 };
+  const n = mountHost(MetadataTab);
+  initRuntime(panelHost([fakePhoto({ id: "p2", filename: "B.ARW", directoryHandle: fakeDir() })], { react: n.react }).api);
+  tree = n.render((t) => {
+    const refs = findDrawn(hiddenCopy(t), (d) => !!d.props?.ref).map((d) => d.props!.ref as { current: unknown });
+    if (refs[0]) refs[0].current = { firstElementChild: narrow };
+    if (refs[1]) refs[1].current = { firstElementChild: single };
+  });
+  (findDrawn(fieldNamed(tree, "Headline"), (x) => x.type === "TextInput")[0].props!.onChange as (v: string) => void)("H");
+  tree = n.render();
+  const select = findDrawn(iptc(), (d) => d.type === "Select")[0];
+  ok("a narrow panel picks the group from a Select", !!select && !visible(iptc()));
+  const opts = (select?.props?.options as { value: string; label: string }[] | undefined) ?? [];
+  ok("the Select offers every group", ["content", "rights", "location", "workflow"].every((v) => opts.some((o) => o.value === v)), JSON.stringify(opts));
+  ok("the Select marks the edited group", opts.find((o) => o.value === "content")?.label === "Content •", JSON.stringify(opts));
+}
+
+function testPanelInset(): void {
+  console.log("Panel inset:");
+  initRuntime(panelHost([]).api);
+  const root = ToolsPanel() as unknown as Drawn;
+  ok("content inset matches core panels", (root.props?.style as Record<string, unknown> | undefined)?.padding === 12, JSON.stringify(root.props?.style));
+}
+
+function testInspectorLook(): void {
+  console.log("Inspector look:");
+  initRuntime(panelHost([]).api);
+  const dump = TagDump({ rows: [{ ifd: "IFD0", tag: 0x0132, name: "DateTime", value: "2026:07:16 09:30:00" }] });
+  const box = findDrawn(dump, (d) => (d.props?.style as Record<string, unknown> | undefined)?.position === "sticky")[0];
+  const bs = (box?.props?.style ?? {}) as Record<string, unknown>;
+  ok("the sticky box sets no tracking of its own (it would resolve at the panel's size)", bs.letterSpacing === undefined, JSON.stringify(bs));
+  const heading = findDrawn(box, (d) => d.type === "span" && (d.props?.style as Record<string, unknown> | undefined)?.letterSpacing === "T:tracking")[0];
+  const hs = (heading?.props?.style ?? {}) as Record<string, unknown>;
+  ok("the heading text carries core's case and tracking", !!heading && hs.textTransform === "T:case" && drawnText(heading).text.includes("IFD0"), JSON.stringify(hs));
+  ok("the heading span sits inside the small kit text", findDrawn(box, (d) => d.type === "Text" && d.props?.size === "xs" && findDrawn(d.children, (x) => x === heading).length > 0).length === 1);
+  ok("the sticky box is opaque in a translucent theme", String(bs.background).includes("T:s2") && /\/\s*1\)$/.test(String(bs.background)), String(bs.background));
+  const name = findDrawn(dump, (d) => d.type === "Text" && d.props?.tone === "muted")[0];
+  ok("a tag name carries its name and id as a tooltip",
+    String(name?.props?.title).includes("DateTime") && String(name?.props?.title).includes("0x0132"), JSON.stringify(name?.props));
+}
+
+/** ISO BMFF box: big-endian size, four-character type, then the payload. */
+function bmffBox(type: string, ...parts: Uint8Array[]): Uint8Array {
+  const len = 8 + parts.reduce((n, p) => n + p.length, 0);
+  const out = new Uint8Array(len);
+  new DataView(out.buffer).setUint32(0, len, false);
+  out.set([...type].map((c) => c.charCodeAt(0)), 4);
+  let at = 8;
+  for (const p of parts) {
+    out.set(p, at);
+    at += p.length;
+  }
+  return out;
+}
+
+function tiffWith(tags: { tag: number; value: string }[]): Uint8Array {
+  const tiff: Tiff = { little: true, ifd0: { tags: [] }, complex: false };
+  for (const t of tags) setAscii(tiff.ifd0, t.tag, t.value);
+  return serializeTiff(tiff);
+}
+
+function testInspectorFormats(): void {
+  console.log("Inspector across RAW containers:");
+  const ascii = (s: string) => new TextEncoder().encode(s);
+  const canonUuid = new Uint8Array([0x85, 0xc0, 0xb6, 0x87, 0x82, 0x0f, 0x11, 0xe0, 0x81, 0x11, 0xf4, 0xce, 0x46, 0x2b, 0x6a, 0x48]);
+  const cr3 = new Uint8Array([
+    ...bmffBox("ftyp", ascii("crx "), new Uint8Array(4)),
+    ...bmffBox("moov",
+      bmffBox("uuid", canonUuid,
+        bmffBox("CNCV", ascii("CanonCR3_001/00.09.00/00.00.00")),
+        bmffBox("CMT1", tiffWith([{ tag: 0x010f, value: "Canon" }, { tag: 0x0110, value: "Canon EOS R5" }])),
+        bmffBox("CMT2", tiffWith([{ tag: 0x9003, value: "2026:06:11 20:33:49" }, { tag: 0x9291, value: "23" }])),
+        bmffBox("CMT4", tiffWith([{ tag: 0x0001, value: "N" }])),
+      ),
+    ),
+  ]);
+  const cr3Rows = readAllTags(cr3);
+  ok("CR3 IFD0 is read", cr3Rows.some((r) => r.ifd === "IFD0" && r.name === "Model" && r.value === "Canon EOS R5"), JSON.stringify(cr3Rows));
+  ok("CR3 Exif is read", cr3Rows.some((r) => r.ifd === "Exif" && r.name === "DateTimeOriginal" && r.value === "2026:06:11 20:33:49"));
+  ok("CR3 GPS is read", cr3Rows.some((r) => r.ifd === "GPS" && r.name === "GPSLatitudeRef" && r.value === "N"));
+  ok("CR3 subseconds are found too", extractSubsec(cr3) === "23");
+
+  const exifTiff = (() => {
+    const t: Tiff = { little: false, ifd0: { tags: [] }, complex: false };
+    setAscii(t.ifd0, 0x010f, "FUJIFILM");
+    setAscii(ensureExif(t), 0x9291, "54");
+    return serializeTiff(t);
+  })();
+  const preview = writeExifIntoJpeg(BARE_JPEG, exifTiff);
+  const raf = new Uint8Array(160 + preview.length);
+  raf.set(ascii("FUJIFILMCCD-RAW 0201FF383501"), 0);
+  new DataView(raf.buffer).setUint32(84, 160, false);
+  new DataView(raf.buffer).setUint32(88, preview.length, false);
+  raf.set(preview, 160);
+  const rafRows = readAllTags(raf);
+  ok("RAF reads the EXIF in its preview JPEG", rafRows.some((r) => r.ifd === "IFD0" && r.name === "Make" && r.value === "FUJIFILM"), JSON.stringify(rafRows));
+  ok("RAF subseconds are found too", extractSubsec(raf) === "54");
+
+  const rw2 = tiffWith([{ tag: 0x010f, value: "Panasonic" }]);
+  rw2[2] = 0x55;
+  rw2[3] = 0x00;
+  ok("RW2's IIU header is read", readAllTags(rw2).some((r) => r.name === "Make" && r.value === "Panasonic"));
+  ok("RW2 is never taken for a writable TIFF", parseTiff(rw2, 0) === null);
+
+  const ids: [string, number, string][] = [
+    ["IFD0", 0x00fe, "NewSubfileType"], ["IFD0", 0x014a, "SubIFDs"], ["IFD0", 0x02bc, "XMP"],
+    ["Exif", 0x9012, "OffsetTimeDigitized"], ["Exif", 0x9203, "BrightnessValue"], ["Exif", 0xa300, "FileSource"],
+    ["Exif", 0xa401, "CustomRendered"], ["IFD0", 0x9003, "DateTimeOriginal"],
+  ];
+  const wrong = ids.filter(([ifd, tag, want]) => tagName(ifd, tag) !== want);
+  ok("standard tags have names", wrong.length === 0, JSON.stringify(wrong.map(([ifd, tag]) => [ifd, tag, tagName(ifd, tag)])));
+}
+
+/** A store-backed renamePhoto that renames the record the way core does. */
+function renamingStore(photos: CatalogPhoto[]) {
+  const fake = installFakeApi(photos, async (id, base) => {
+    const p = fake.state.photos.find((x) => x.id === id)!;
+    const filename = `${base}${p.filename.slice(p.filename.lastIndexOf("."))}`;
+    fake.state.photos = fake.state.photos.map((x) => (x.id === id ? { ...x, filename } : x));
+    return { ok: true, filename };
+  });
+  return fake;
+}
+
+async function testRenameCarriesSidecars(): Promise<void> {
+  console.log("Rename carries .xmp sidecars:");
+  const dir = fakeDir({
+    "DSC01318.xmp": upsertXmp(null, { meta: { iptc: { headline: "Head DSC01318" } } }),
+    "gradient_tif.xmp": upsertXmp(null, { meta: { iptc: { headline: "Head gradient" } } }),
+  });
+  const raw = fakePhoto({ id: "raw", filename: "DSC01318.ARW", folder: "T", directoryHandle: dir });
+  const tif = fakePhoto({ id: "tif", filename: "gradient.tif", folder: "T", directoryHandle: dir });
+  const fake = renamingStore([raw, tif]);
+  const out = await applyRename(planRename([raw, tif], { ...DEFAULT_OPTIONS, template: "{name}_r" }));
+  ok("both renamed", out.renamed === 2, JSON.stringify(out));
+  ok("the RAW's sidecar follows it", dir.files.has("DSC01318_r.xmp") && !dir.files.has("DSC01318.xmp"), JSON.stringify([...dir.files.keys()]));
+  ok("the TIFF's sidecar follows it", dir.files.has("gradient_r_tif.xmp") && !dir.files.has("gradient_tif.xmp"), JSON.stringify([...dir.files.keys()]));
+  const renamed = fake.state.photos.find((p) => p.id === "raw")!;
+  ok("IPTC reads back under the new name", (await readIptc(renamed)).headline === "Head DSC01318");
+
+  const swapDir = fakeDir({ "a.xmp": upsertXmp(null, { meta: { artist: "A" } }), "b.xmp": upsertXmp(null, { meta: { artist: "B" } }) });
+  renamingStore([
+    fakePhoto({ id: "a", filename: "a.ARW", folder: "S", directoryHandle: swapDir }),
+    fakePhoto({ id: "b", filename: "b.ARW", folder: "S", directoryHandle: swapDir }),
+  ]);
+  await applyRename({
+    items: [
+      { id: "a", oldName: "a.ARW", newName: "b.ARW", newBase: "b", unchanged: false },
+      { id: "b", oldName: "b.ARW", newName: "a.ARW", newBase: "a", unchanged: false },
+    ],
+    duplicates: [],
+    needsTempPass: true,
+    unknownTokens: [],
+  });
+  ok("a two-pass swap swaps the sidecars",
+    readXmp(swapDir.files.get("b.xmp") ?? "").meta.artist === "A" && readXmp(swapDir.files.get("a.xmp") ?? "").meta.artist === "B", JSON.stringify([...swapDir.files.keys()]));
+  ok("no temporary sidecar is left", [...swapDir.files.keys()].every((k) => !k.startsWith("__aet_")));
+
+  const busyDir = fakeDir({ "c.xmp": upsertXmp(null, { meta: { artist: "C" } }), "d.xmp": "another tool's packet" });
+  renamingStore([fakePhoto({ id: "c", filename: "c.ARW", folder: "B", directoryHandle: busyDir })]);
+  const blocked = await applyRename({ items: [{ id: "c", oldName: "c.ARW", newName: "d.ARW", newBase: "d", unchanged: false }], duplicates: [], needsTempPass: false, unknownTokens: [] });
+  ok("a sidecar already at the new name is left alone", busyDir.files.get("d.xmp") === "another tool's packet" && busyDir.files.has("c.xmp"));
+  ok("the stranded sidecar is reported", blocked.sidecars.length === 1 && blocked.sidecars[0].name === "c.ARW", JSON.stringify(blocked.sidecars));
+
+  const pairDir = fakeDir({ "e.xmp": upsertXmp(null, { meta: { artist: "E" } }) });
+  renamingStore([
+    fakePhoto({ id: "e", filename: "e.ARW", folder: "P", directoryHandle: pairDir }),
+    fakePhoto({ id: "e2", filename: "e.DNG", folder: "P", directoryHandle: pairDir }),
+  ]);
+  await applyRename({ items: [{ id: "e", oldName: "e.ARW", newName: "f.ARW", newBase: "f", unchanged: false }], duplicates: [], needsTempPass: false, unknownTokens: [] });
+  ok("a sidecar another photo still uses is copied, not moved",
+    pairDir.files.has("e.xmp") && readXmp(pairDir.files.get("f.xmp") ?? "").meta.artist === "E", JSON.stringify([...pairDir.files.keys()]));
+
+  const host = panelHost([fakePhoto({ id: "n1", filename: "a.ARW" })], {
+    renamePhoto: async (_id, base) => ({ ok: true, filename: `${base}.ARW` }),
+  });
+  initRuntime(host.api);
+  ok("renaming a photo with no folder handle still succeeds", (await applyRename(planRename([fakePhoto({ id: "n1", filename: "a.ARW" })], { ...DEFAULT_OPTIONS, template: "z" }))).renamed === 1);
+}
+
+async function testSubsecWarning(): Promise<void> {
+  console.log("Subsecond warning:");
+  const withSub = fakePhoto({ id: "w1", filename: "A.NEF", exif: { dateTimeOriginal: "2026:07:15 12:08:41" }, fileHandle: fakeFile(buildSubsecTiff([{ tag: 0x9291, value: "541" }])).handle });
+  const without = fakePhoto({ id: "w2", filename: "B.ARW", exif: { dateTimeOriginal: "2026:07:15 12:08:42" }, fileHandle: fakeFile(buildSubsecTiff([])).handle });
+  initRuntime(panelHost([withSub, without], { template: "{date}_{time}.{subsec}" }).api);
+  await harvestSubsec([withSub, without]);
+  const text = drawnText(RenameTab()).text.join("");
+  ok("a mixed selection says how many files lack subseconds", text.includes("1 of 2") && text.includes("{subsec}"), text);
+}
+
+// ── fixes from the 2026-12-01 real-app test ──────────────────────────────────
+
+function testGroupMarkerStaysOnItsLine(): void {
+  console.log("IPTC edited-group marker:");
+  const m = mountHost(MetadataTab);
+  initRuntime(panelHost([fakePhoto({ id: "gm", filename: "A.ARW", directoryHandle: fakeDir() })], { react: m.react }).api);
+  let tree = m.render();
+  (findDrawn(fieldNamed(tree, "Headline"), (x) => x.type === "TextInput")[0].props!.onChange as (v: string) => void)("H");
+  tree = m.render();
+  const iptc = fieldNamed(tree, "IPTC");
+  const seg = findDrawn(iptc, (d) => d.type === "SegmentedControl" && !findDrawn(hiddenCopy(iptc), (x) => x === d).length)[0];
+  const content = (seg?.props?.options as { value: string; label: unknown }[]).find((o) => o.value === "content")!;
+  const marker = findDrawn(content.label, (d) => d.type === "span" && d.children.some((c) => typeof c === "string" && c.includes("•")))[0];
+  const st = (marker?.props?.style ?? {}) as Record<string, unknown>;
+  ok("the marker hangs outside the label", st.position === "absolute" && st.left === "100%", JSON.stringify(st));
+  ok("the marker never wraps below the label's line", st.whiteSpace === "nowrap", JSON.stringify(st));
+}
+
+async function testEdgeWhitespaceWritesInPlace(): Promise<void> {
+  console.log("Edge whitespace in EXIF text:");
+  const jpg = writeExifIntoJpeg(BARE_JPEG, cameraTiff(false));
+  const file = fakeFile(jpg);
+  const photo = fakePhoto({ id: "ws1", filename: "shot2.jpg", fileHandle: file.handle, directoryHandle: fakeDir() });
+  const fake = installFakeApi([photo]);
+  const [r] = await applyMetadata([photo], { artist: "Jane Doe ", copyright: " (c) Rig", description: "Caption\n" }, { kind: "none" });
+  const t = getExifTiff(file.state.bytes);
+  const re = t ? parseTiff(t, 0) : null;
+  ok("a trailing space still writes in place", r.ok && r.mode === "in-place", JSON.stringify(r));
+  ok("the file carries the trimmed creator", getAscii(re?.ifd0, 0x013b) === "Jane Doe", String(getAscii(re?.ifd0, 0x013b)));
+  const exif = fake.state.photos[0].exif;
+  ok("the catalogue matches the file", exif.artist === "Jane Doe" && exif.copyright === "(c) Rig" && exif.imageDescription === "Caption", JSON.stringify(exif));
+
+  const file2 = fakeFile(jpg);
+  const p2 = fakePhoto({ id: "ws2", filename: "shot3.jpg", fileHandle: file2.handle, directoryHandle: fakeDir() });
+  installFakeApi([p2]);
+  const [r2] = await applyMetadata([p2], { artist: "Tmpl creator {model}" }, { kind: "none" });
+  const t2 = getExifTiff(file2.state.bytes);
+  ok("a token that resolves to nothing at the end still writes in place", r2.ok && r2.mode === "in-place", JSON.stringify(r2));
+  ok("…without the dangling space", !!t2 && getAscii(parseTiff(t2, 0)?.ifd0, 0x013b) === "Tmpl creator");
+
+  const dir3 = fakeDir();
+  const p3 = fakePhoto({ id: "ws3", filename: "shot4.jpg", fileHandle: fakeFile(jpg).handle, directoryHandle: dir3 });
+  installFakeApi([p3]);
+  const [r3] = await applyMetadata([p3], { iptc: { city: " Calgary " } }, { kind: "none" });
+  ok("IPTC text is trimmed the same way", r3.ok && readXmp(dir3.files.get("shot4_jpg.xmp") ?? "").meta.iptc?.city === "Calgary");
+}
+
+async function testSignedEntry(): Promise<void> {
+  console.log("Shift and GPS take a direction, not a typed sign:");
+  const file = fakeFile(datedTiff("2026:07:16 09:30:00"));
+  const photo = fakePhoto({ id: "neg", filename: "gradient_r.tif", fileHandle: file.handle, directoryHandle: fakeDir(), exif: { dateTimeOriginal: "2026:07:16 09:30:00" } });
+  const m = mountHost(MetadataTab);
+  initRuntime(panelHost([photo], { react: m.react }).api);
+  m.render();
+  await settle();
+  let tree = m.render();
+  (segmentedWith(tree, "shift")!.props!.onChange as (v: string) => void)("shift");
+  tree = m.render();
+  const hours = findDrawn(fieldNamed(tree, "Hours"), (d) => d.type === "NumberInput")[0];
+  const minutes = findDrawn(fieldNamed(tree, "Minutes"), (d) => d.type === "NumberInput")[0];
+  ok("shift amounts never need a minus sign", hours?.props?.min === 0 && minutes?.props?.min === 0, JSON.stringify([hours?.props?.min, minutes?.props?.min]));
+  const dir = segmentedWith(tree, "earlier");
+  ok("shift offers earlier and later, with tooltips",
+    !!dir && (dir.props!.options as { value: string; title?: string }[]).every((o) => ["earlier", "later"].includes(o.value) && !!o.title), JSON.stringify(dir?.props?.options));
+  (dir!.props!.onChange as (v: string) => void)("earlier");
+  tree = m.render();
+  (findDrawn(fieldNamed(tree, "Hours"), (d) => d.type === "NumberInput")[0].props!.onChange as (v: number) => void)(2);
+  tree = m.render();
+
+  (findDrawn(fieldNamed(tree, "GPS"), (d) => d.type === "Toggle")[0].props!.onChange as (v: boolean) => void)(true);
+  tree = m.render();
+  const lat = findDrawn(fieldNamed(tree, "Latitude"), (d) => d.type === "NumberInput")[0];
+  const lon = findDrawn(fieldNamed(tree, "Longitude"), (d) => d.type === "NumberInput")[0];
+  ok("coordinates are entered as magnitudes",
+    lat?.props?.min === 0 && lat.props.max === 90 && lon?.props?.min === 0 && lon.props.max === 180, JSON.stringify([lat?.props, lon?.props]));
+  (lat!.props!.onChange as (v: number) => void)(51.0447);
+  (lon!.props!.onChange as (v: number) => void)(114.0719);
+  tree = m.render();
+  const west = segmentedWith(tree, "W");
+  ok("longitude offers east and west", !!west && (west.props!.options as { value: string }[]).map((o) => o.value).join() === "E,W", JSON.stringify(west?.props?.options));
+  ok("latitude offers north and south", (segmentedWith(tree, "S")?.props?.options as { value: string }[] | undefined)?.map((o) => o.value).join() === "N,S");
+  (west!.props!.onChange as (v: string) => void)("W");
+  tree = m.render();
+  await (applyButton(tree).props!.onClick as () => Promise<void>)();
+  const t = parseTiff(file.state.bytes, 0);
+  ok("an earlier shift moves the time back", getAscii(t?.ifd0.exif, 0x9003) === "2026:07:16 07:30:00", String(getAscii(t?.ifd0.exif, 0x9003)));
+  ok("west longitude is written as W", getAscii(t?.ifd0.gps, 0x0003) === "W" && getAscii(t?.ifd0.gps, 0x0001) === "N",
+    JSON.stringify([getAscii(t?.ifd0.gps, 0x0001), getAscii(t?.ifd0.gps, 0x0003)]));
+
+  const south = fakePhoto({ id: "sth", filename: "s.ARW", directoryHandle: fakeDir(), exif: { gpsLatitude: -33.8688, gpsLongitude: 151.2093 } });
+  const s = mountHost(MetadataTab);
+  initRuntime(panelHost([south], { react: s.react }).api);
+  s.render();
+  let st = s.render();
+  (findDrawn(fieldNamed(st, "GPS"), (d) => d.type === "Toggle")[0].props!.onChange as (v: boolean) => void)(true);
+  st = s.render();
+  const southLat = findDrawn(fieldNamed(st, "Latitude"), (d) => d.type === "NumberInput")[0]?.props?.value;
+  ok("a southern photo prefills S and a positive latitude", segmentedWith(st, "S")?.props?.value === "S" && southLat === 33.8688,
+    JSON.stringify([segmentedWith(st, "S")?.props?.value, southLat]));
+}
+
+async function testTemplateSavesOnlyEdits(): Promise<void> {
+  console.log("Templates save only the fields edited:");
+  const tpl = templateFromForm("T", { ...emptyForm(), artist: "Kim", description: "Prefilled", city: "Calgary" }, { artist: true, city: true });
+  ok("only touched fields are kept", JSON.stringify(tpl.values) === JSON.stringify({ artist: "Kim", city: "Calgary" }), JSON.stringify(tpl.values));
+
+  const photo = fakePhoto({
+    id: "tp",
+    filename: "gradient_r.tif",
+    directoryHandle: fakeDir({ "gradient_r_tif.xmp": upsertXmp(null, { meta: { iptc: { headline: "Head gradient", jobId: "JOB-002" } } }) }),
+    exif: { imageDescription: "Shot 20251224 #002", copyright: "(c) 2025 Rig" },
+  });
+  const m = mountHost(MetadataTab);
+  const host = panelHost([photo], { react: m.react });
+  initRuntime(host.api);
+  m.render();
+  await settle();
+  let tree = m.render();
+  (findDrawn(fieldNamed(tree, "Creator"), (d) => d.type === "TextInput")[0].props!.onChange as (v: string) => void)("Trip creator");
+  tree = m.render();
+  (inputByPlaceholder(tree, "Template name")!.props!.onChange as (v: string) => void)("Trip");
+  tree = m.render();
+  const save = findDrawn(tree, (d) => d.type === "Button" && drawnText(d.children).text.join("") === "Save")[0];
+  (save!.props!.onClick as () => void)();
+  const saved = host.api.settings.get<{ name: string; values: Record<string, string> }[]>("metadata.templates", [])[0];
+  ok("a template from one photo keeps none of its prefilled values",
+    !!saved && !("description" in saved.values) && !("copyright" in saved.values) && !("headline" in saved.values) && !("jobId" in saved.values), JSON.stringify(saved));
+  ok("…and keeps what was typed", saved?.values.artist === "Trip creator", JSON.stringify(saved));
+}
+
+function rawTag(tag: number, type: number, bytes: Uint8Array) {
+  const size = ({ 1: 1, 3: 2, 4: 4, 7: 1 } as Record<number, number>)[type];
+  return { tag, type, count: bytes.length / size, bytes };
+}
+
+function u16le(...v: number[]): Uint8Array {
+  const b = new Uint8Array(v.length * 2);
+  v.forEach((x, i) => new DataView(b.buffer).setUint16(i * 2, x, true));
+  return b;
+}
+
+function u32le(...v: number[]): Uint8Array {
+  const b = new Uint8Array(v.length * 4);
+  v.forEach((x, i) => new DataView(b.buffer).setUint32(i * 4, x, true));
+  return b;
+}
+
+function testRw2Inspector(): void {
+  console.log("Panasonic RW2 inspector:");
+  const jpgFromRaw = new Uint8Array(4000);
+  jpgFromRaw.set([0xff, 0xd8, 0xff, 0xe1], 0);
+  const tiff: Tiff = {
+    little: true,
+    ifd0: {
+      tags: [
+        rawTag(0x0002, 3, u16le(5776)),
+        rawTag(0x0027, 7, new Uint8Array(40).fill(7)),
+        rawTag(0x002e, 7, jpgFromRaw),
+        rawTag(0x0118, 4, u32le(3817984)),
+        rawTag(0x0119, 7, new Uint8Array(32).fill(1)),
+        rawTag(0x011b, 7, new Uint8Array(66).fill(2)),
+        rawTag(0x011c, 3, u16le(407)),
+      ],
+    },
+    complex: false,
+  };
+  setAscii(tiff.ifd0, 0x010f, "Panasonic");
+  const rw2 = serializeTiff(tiff);
+  rw2[2] = 0x55;
+  rw2[3] = 0x00;
+  const rows = readAllTags(rw2);
+  const row = (tag: number) => rows.find((r) => r.ifd === "IFD0" && r.tag === tag);
+  ok("Panasonic tags take Panasonic names", row(0x0002)?.name === "SensorWidth" && row(0x0027)?.name === "WBInfo2" && row(0x002e)?.name === "JpgFromRaw",
+    JSON.stringify(rows.map((r) => [r.tag, r.name])));
+  ok("ids that overlap TIFF take Panasonic's meaning",
+    row(0x0118)?.name === "RawDataOffset" && row(0x0119)?.name === "DistortionInfo" && row(0x011c)?.name === "Gamma",
+    JSON.stringify([row(0x0118)?.name, row(0x0119)?.name, row(0x011c)?.name]));
+  ok("…never TIFF's", row(0x011b)?.name !== "YResolution", String(row(0x011b)?.name));
+  ok("Make keeps its TIFF name", row(0x010f)?.name === "Make");
+  ok("the embedded JPEG shows by size", row(0x002e)?.value === "(JPEG preview, 4000 bytes)", String(row(0x002e)?.value));
+  ok("no Panasonic row is a long hex run", rows.every((r) => r.value.length <= 60), JSON.stringify(rows.filter((r) => r.value.length > 60)));
+  ok("an ordinary TIFF keeps YResolution", tagName("IFD0", 0x011b) === "YResolution");
+}
+
+function testBinaryTags(): void {
+  console.log("Binary tags read as text or size:");
+  const ascii = (s: string) => new TextEncoder().encode(s);
+  const comment = (prefix: string, body: Uint8Array) => {
+    const out = new Uint8Array(8 + body.length);
+    out.set(ascii(prefix), 0);
+    out.set(body, 8);
+    return out;
+  };
+  const utf16le = (s: string) => u16le(...[...s].map((c) => c.charCodeAt(0)));
+  const t: Tiff = {
+    little: true,
+    ifd0: { tags: [rawTag(0xc4a5, 7, new Uint8Array(120).fill(3)), rawTag(0x9999, 7, new Uint8Array(48).fill(0xab)), rawTag(0x9998, 7, new Uint8Array([1, 2, 3, 4]))] },
+    complex: false,
+  };
+  const exif = ensureExif(t);
+  exif.tags.push(rawTag(0x927c, 7, new Uint8Array(300).fill(9)));
+  exif.tags.push(rawTag(0x9286, 7, comment("ASCII\0\0\0", ascii("Hello there   "))));
+  const rows = readAllTags(serializeTiff(t));
+  const v = (ifd: string, tag: number) => rows.find((r) => r.ifd === ifd && r.tag === tag)?.value;
+  ok("ASCII UserComment is decoded", v("Exif", 0x9286) === "Hello there", String(v("Exif", 0x9286)));
+  ok("MakerNote shows by size", v("Exif", 0x927c) === "(maker note, 300 bytes)", String(v("Exif", 0x927c)));
+  ok("PrintIM shows by size", v("IFD0", 0xc4a5) === "(PrintIM, 120 bytes)", String(v("IFD0", 0xc4a5)));
+  ok("a long unknown run shows by size", v("IFD0", 0x9999) === "(48 bytes)", String(v("IFD0", 0x9999)));
+  const unknown = rows.find((r) => r.tag === 0x9999);
+  ok("…its leading bytes stay in the tooltip", unknown?.detail?.startsWith("ab ab ab") === true, JSON.stringify(unknown));
+  ok("a short run still shows its bytes", v("IFD0", 0x9998) === "01 02 03 04", String(v("IFD0", 0x9998)));
+
+  const u: Tiff = { little: true, ifd0: { tags: [] }, complex: false };
+  ensureExif(u).tags.push(rawTag(0x9286, 7, comment("UNICODE\0", utf16le("Café"))));
+  ok("UNICODE UserComment is decoded", readAllTags(serializeTiff(u)).find((r) => r.tag === 0x9286)?.value === "Café");
+  const blank: Tiff = { little: true, ifd0: { tags: [] }, complex: false };
+  ensureExif(blank).tags.push(rawTag(0x9286, 7, comment("ASCII\0\0\0", ascii(" ".repeat(64)))));
+  ok("a blank UserComment reads empty, not as hex", readAllTags(serializeTiff(blank)).find((r) => r.tag === 0x9286)?.value === "");
+
+  initRuntime(panelHost([]).api);
+  const dump = TagDump({ rows: [{ ifd: "IFD0", tag: 0x9999, name: "Tag 0x9999", value: "(48 bytes)", detail: "ab ab ab" }] });
+  ok("the inspector shows the byte preview as a tooltip", findDrawn(dump, (d) => d.type === "Text" && d.props?.title === "ab ab ab").length === 1);
+}
+
+function testSubsecNeedsCaptureTime(): void {
+  console.log("Subseconds pair only with a catalogue capture time:");
+  initRuntime({ naming: coreNaming } as unknown as SafelightAPI);
+  const opts = { ...DEFAULT_OPTIONS, template: "{yyyy}{mon}{day}_{hour}{min}{sec}.{subsec}" };
+  const undated = fakePhoto({ id: "rw2", filename: "P1.rw2", dateCreated: Date.parse("2026-12-01T08:31:13"), exif: {} } as Partial<CatalogPhoto>);
+  const name = renderTemplate(undated, 0, opts, new Map([["rw2", "697"]]));
+  ok("no subseconds on a fallback import time", !name.includes("697"), name);
+  ok("a dated photo still takes them", renderTemplate(fakePhoto({ id: "d", exif: { dateTimeOriginal: "2026:06:11 20:33:49" } }), 0, opts, new Map([["d", "697"]])) === "20260611_203349.697");
+}
+
+function testRenamePreviewKeepsNewName(): void {
+  console.log("Rename preview at a narrow rail:");
+  initRuntime(panelHost([fakePhoto({ id: "np", filename: "gradient_r.tif" })], { template: "{name}_{seq}" }).api);
+  const tree = RenameTab();
+  const list = previewList(tree);
+  const texts = findDrawn(list, (d) => d.type === "Text");
+  const newName = texts.find((d) => drawnText(d.children).text.join("") === "gradient_r_001.tif");
+  const oldName = texts.find((d) => drawnText(d.children).text.join("") === "gradient_r.tif");
+  ok("the new name is never cut", !!newName && newName.props?.truncate !== true, JSON.stringify(newName?.props));
+  ok("the old name gives way first", oldName?.props?.truncate === true);
+}
+
+function testInspectorNameColumn(): void {
+  console.log("Inspector rows, laid out like the Info panel:");
+  initRuntime(panelHost([]).api);
+  const dump = TagDump({ rows: [
+    { ifd: "IFD0", tag: 0x0100, name: "ImageWidth", value: "2" },
+    { ifd: "IFD0", tag: 0x0106, name: "PhotometricInterpretation", value: "2" },
+    { ifd: "IFD0", tag: 0x013b, name: "Artist", value: "" },
+  ] });
+  const style = (d: Drawn | undefined) => (d?.props?.style ?? {}) as Record<string, unknown>;
+  ok("no shared name column, so one long name never narrows every row's value",
+    findDrawn(dump, (d) => style(d).gridTemplateColumns !== undefined).length === 0);
+  const rows = findDrawn(dump, (d) => d.type === "div" && style(d).flexWrap === "wrap");
+  ok("each tag is its own row", rows.length === 3, String(rows.length));
+  ok("a row's value drops under its name rather than either being cut",
+    rows.every((r) => style(r).display === "flex" && style(r).alignItems === "baseline"), JSON.stringify(rows.map(style)));
+  const kids = (d: Drawn | undefined) => (d ? (d.children.flat(Infinity) as Drawn[]) : []);
+  const name = kids(rows[1]).find((c) => c?.type === "Text");
+  ok("the name is a kit text sitting in the row itself", name?.props?.tone === "muted", JSON.stringify(name?.props));
+  ok("a long name is never cut", name?.props?.truncate !== true, JSON.stringify(name?.props));
+  const nameKids = (name?.children.flat(Infinity) ?? []) as unknown[];
+  ok("a long name breaks between its words",
+    JSON.stringify(nameKids.map((k) => (typeof k === "string" ? k : (k as Drawn).type))) === JSON.stringify(["Photometric", "wbr", "Interpretation"]),
+    JSON.stringify(nameKids));
+  ok("a name breaks inside a word only when the word can't fit a line", style(rows[1]).overflowWrap === "anywhere", JSON.stringify(style(rows[1])));
+  ok("names split at each word, keeping acronyms and trailing digits whole",
+    JSON.stringify(nameWords("RecommendedExposureIndex")) === JSON.stringify(["Recommended", "Exposure", "Index"]) &&
+    JSON.stringify(nameWords("GPSLatitudeRef")) === JSON.stringify(["GPS", "Latitude", "Ref"]) &&
+    JSON.stringify(nameWords("JpgFromRaw2")) === JSON.stringify(["Jpg", "From", "Raw2"]) &&
+    JSON.stringify(nameWords("ISO")) === JSON.stringify(["ISO"]) &&
+    JSON.stringify(nameWords("0x0039")) === JSON.stringify(["0x0039"]),
+    JSON.stringify(["RecommendedExposureIndex", "GPSLatitudeRef", "JpgFromRaw2", "ISO", "0x0039"].map(nameWords)));
+  const valueBox = kids(rows[1]).find((c) => c?.type === "div");
+  ok("the value's text is a flex item, so its line box is the text's own size and shares the name's baseline",
+    style(valueBox).display === "flex" && findDrawn(valueBox, (d) => d.type === "Text").length === 1, JSON.stringify(style(valueBox)));
+  ok("values sit at the row's end, as in the Info panel",
+    style(valueBox).marginLeft === "auto" && style(valueBox).textAlign === "right", JSON.stringify(style(valueBox)));
+  ok("a value breaks inside a word only when the word can't fit a line", style(valueBox).overflowWrap === "anywhere");
+  const value = findDrawn(valueBox, (d) => d.type === "Text")[0];
+  ok("values take the Info panel's secondary tone", value?.props?.tone === "secondary", JSON.stringify(value?.props));
+}
+
+async function testNumberRanges(): Promise<void> {
+  console.log("Out-of-range numbers keep Apply off:");
+  const file = fakeFile(datedTiff("2026:07:16 09:30:00"));
+  const photo = fakePhoto({ id: "rng", filename: "teapot.tif", fileHandle: file.handle, directoryHandle: fakeDir(), exif: { dateTimeOriginal: "2026:07:16 09:30:00" } });
+  const m = mountHost(MetadataTab);
+  initRuntime(panelHost([photo], { react: m.react }).api);
+  m.render();
+  await settle();
+  let tree = m.render();
+  (findDrawn(fieldNamed(tree, "GPS"), (d) => d.type === "Toggle")[0].props!.onChange as (v: boolean) => void)(true);
+  tree = m.render();
+  const type = (label: string, v: number) => {
+    (findDrawn(fieldNamed(tree, label), (d) => d.type === "NumberInput")[0].props!.onChange as (n: number) => void)(v);
+    tree = m.render();
+  };
+  const errors = () => findDrawn(tree, (d) => d.type === "Callout" && d.props?.tone === "error").map((d) => drawnText(d).text.join(""));
+  type("Latitude", 95);
+  type("Longitude", 200);
+  ok("latitude 95 and longitude 200 keep Apply off", applyButton(tree).props?.disabled === true);
+  ok("…and say which field is out of range",
+    errors().some((e) => e.includes("Latitude") && e.includes("90")) && errors().some((e) => e.includes("Longitude") && e.includes("180")), JSON.stringify(errors()));
+  type("Latitude", 51.0447);
+  ok("one bad coordinate still keeps Apply off", applyButton(tree).props?.disabled === true);
+  type("Longitude", 114.0719);
+  ok("coordinates in range turn Apply on", applyButton(tree).props?.disabled === false && errors().length === 0, JSON.stringify(errors()));
+
+  (findDrawn(fieldNamed(tree, "GPS"), (d) => d.type === "Toggle")[0].props!.onChange as (v: boolean) => void)(false);
+  tree = m.render();
+  (segmentedWith(tree, "shift")!.props!.onChange as (v: string) => void)("shift");
+  tree = m.render();
+  type("Minutes", 75);
+  ok("75 minutes keeps Apply off", applyButton(tree).props?.disabled === true && errors().some((e) => e.includes("Minutes")), JSON.stringify(errors()));
+  type("Minutes", 30);
+  type("Hours", 73);
+  ok("73 hours keeps Apply off", applyButton(tree).props?.disabled === true && errors().some((e) => e.includes("Hours")), JSON.stringify(errors()));
+  type("Hours", 2);
+  ok("a shift in range turns Apply on", applyButton(tree).props?.disabled === false);
+
+  const before = file.state.writes;
+  initRuntime(panelHost([photo]).api);
+  const refused = await applyMetadata([photo], { gpsLat: 95, gpsLon: 200 }, { kind: "none" }).then(() => null, (e: unknown) => e);
+  ok("the writer refuses impossible coordinates too", refused instanceof Error && file.state.writes === before, String(refused));
+}
+
+function testVersionTagsAndPanasonicIds(): void {
+  console.log("Version tags as text, more Panasonic names:");
+  const ascii = (s: string) => new TextEncoder().encode(s);
+  const t: Tiff = { little: true, ifd0: { tags: [] }, complex: false };
+  const exif = ensureExif(t);
+  exif.tags.push(rawTag(0x9000, 7, ascii("0231")));
+  exif.tags.push(rawTag(0xa000, 7, ascii("0100")));
+  exif.tags.push(rawTag(0x9101, 7, new Uint8Array([1, 2, 3, 0])));
+  const rows = readAllTags(serializeTiff(t));
+  const v = (tag: number) => rows.find((r) => r.tag === tag)?.value;
+  ok("ExifVersion reads as text", v(0x9000) === "0231", String(v(0x9000)));
+  ok("FlashpixVersion reads as text", v(0xa000) === "0100", String(v(0xa000)));
+  ok("a short run that isn't text keeps its bytes", v(0x9101) === "01 02 03 00", String(v(0x9101)));
+
+  const jpg2 = new Uint8Array(2000);
+  jpg2.set([0xff, 0xd8, 0xff, 0xe1], 0);
+  const p: Tiff = {
+    little: true,
+    ifd0: { tags: [rawTag(0x0001, 7, ascii("0500")), rawTag(0x0037, 4, u32le(800)), rawTag(0x0127, 7, jpg2)] },
+    complex: false,
+  };
+  const rw2 = serializeTiff(p);
+  rw2[2] = 0x55;
+  rw2[3] = 0x00;
+  const prow = readAllTags(rw2);
+  const r = (tag: number) => prow.find((x) => x.ifd === "IFD0" && x.tag === tag);
+  ok("PanasonicRawVersion reads as text", r(0x0001)?.value === "0500", String(r(0x0001)?.value));
+  ok("0x0037 is Panasonic's ISO", r(0x0037)?.name === "ISO" && r(0x0037)?.value === "800", JSON.stringify(r(0x0037)));
+  ok("0x0127 is the second preview, shown by size", r(0x0127)?.name === "JpgFromRaw2" && r(0x0127)?.value === "(JPEG preview, 2000 bytes)", JSON.stringify(r(0x0127)));
+}
+
+function testNumberingClamps(): void {
+  console.log("Numbering fields keep to their ranges:");
+  const three = ["a.CR3", "b.ARW", "c.NEF"].map((f, i) => fakePhoto({ id: `n${i}`, filename: f }));
+  const m = mountHost(RenameTab);
+  initRuntime(panelHost(three, { template: "img_{seq}", react: m.react }).api);
+  let tree = m.render();
+  const type = (label: string, v: number) => {
+    (findDrawn(fieldNamed(tree, label), (d) => d.type === "NumberInput")[0].props!.onChange as (n: number) => void)(v);
+    tree = m.render();
+  };
+  const valueOf = (label: string) => findDrawn(fieldNamed(tree, label), (d) => d.type === "NumberInput")[0]?.props?.value;
+  const names = () => drawnText(previewList(tree)).text.filter((t) => t.startsWith("img_"));
+  type("Start", -5);
+  ok("a negative start becomes 0", valueOf("Start") === 0, String(valueOf("Start")));
+  ok("…so numbers count up from 000", names().join(",") === "img_000.CR3,img_001.ARW,img_002.NEF", JSON.stringify(names()));
+  type("Start", -1);
+  ok("start -1 never repeats a number", names().join(",") === "img_000.CR3,img_001.ARW,img_002.NEF", JSON.stringify(names()));
+  type("Start", 4.7);
+  ok("a fractional start is truncated", valueOf("Start") === 4);
+  type("Digits", 20);
+  ok("digits above 8 become 8", valueOf("Digits") === 8, String(valueOf("Digits")));
+  type("Digits", 0);
+  ok("digits 0 still becomes 1", valueOf("Digits") === 1);
+  type("Step", 0);
+  ok("step 0 still becomes 1", valueOf("Step") === 1);
+  type("Digits", 3);
+  type("Start", 5);
+  type("Step", -1);
+  ok("a negative step becomes 1", valueOf("Step") === 1, String(valueOf("Step")));
+  ok("…so numbers never count down or repeat", names().join(",") === "img_005.CR3,img_006.ARW,img_007.NEF", JSON.stringify(names()));
+  type("Step", 2.9);
+  ok("a fractional step is truncated", valueOf("Step") === 2, String(valueOf("Step")));
+
+  initRuntime({ naming: coreNaming } as unknown as SafelightAPI);
+  const saved = { ...DEFAULT_OPTIONS, template: "img_{seq}", seqStart: 1, seqStep: -1 };
+  const plan = planRename(["shot2.jpg", "shot3.jpg", "teapot.jpg"].map((f, i) => fakePhoto({ id: `s${i}`, filename: f, folder: "T" })), saved);
+  ok("a negative step saved by an earlier version still counts up", plan.items.map((i) => i.newName).join(",") === "img_001.jpg,img_002.jpg,img_003.jpg", JSON.stringify(plan.items.map((i) => i.newName)));
+  ok("…with no duplicate names", plan.duplicates.length === 0, JSON.stringify(plan.duplicates));
+}
+
+function testRenamePreviewBreaks(): void {
+  console.log("Rename preview wraps at spaces:");
+  initRuntime(panelHost([fakePhoto({ id: "cn", filename: "7E4A0650.CR3", exif: { cameraModel: "Canon EOS R7" } } as Partial<CatalogPhoto>)], { template: "{name}_{model}_{seq}" }).api);
+  const list = previewList(RenameTab());
+  const style = (d: Drawn | undefined) => (d?.props?.style ?? {}) as Record<string, unknown>;
+  const cells = list ? findDrawn(list, (d) => d.type === "div" && findDrawn(d.children, (x) => x.type === "Text").length === 1 && findDrawn(d.children, (x) => x.type === "div").length === 0) : [];
+  const newCell = cells.find((c) => drawnText(c).text.join("").includes("Canon"));
+  ok("the new name breaks inside a word only when the word can't fit a line",
+    style(newCell).overflowWrap === "break-word", JSON.stringify(style(newCell)));
+  ok("preview cells hold their text as flex items, so lines take the text's own height",
+    cells.length >= 3 && cells.every((c) => style(c).display === "flex" || style(c).display === "grid"), JSON.stringify(cells.map(style)));
+  ok("the list sets no loose line height", style(list).lineHeight === undefined, JSON.stringify(style(list)));
+}
+
+function testRenamePreviewRow(): void {
+  console.log("Rename preview row never squeezes the new name:");
+  const oldName = "2026-06-11 203349-0230.rw2";
+  initRuntime(panelHost([fakePhoto({ id: "rw", filename: oldName })], { template: "{name}_{seq}" }).api);
+  const list = previewList(RenameTab());
+  const style = (d: Drawn | undefined) => (d?.props?.style ?? {}) as Record<string, unknown>;
+  const kids = (d: Drawn | undefined) => (d ? (d.children.flat(Infinity) as Drawn[]).filter((c) => c && typeof c === "object") : []);
+  const oldText = findDrawn(list, (d) => d.type === "div" && kids(d).some((c) => c.type === "Text" && drawnText(c).text.join("") === oldName))[0];
+  const oldCell = findDrawn(list, (d) => d.type === "div" && kids(d).includes(oldText))[0];
+  const row = findDrawn(list, (d) => d.type === "div" && kids(d).includes(oldCell))[0];
+  const newGroup = kids(row).find((c) => c !== oldCell);
+  ok("a row wraps, so a new name too wide to sit beside the old one moves under it",
+    style(row).display === "flex" && style(row).flexWrap === "wrap" && style(row).alignItems === "baseline", JSON.stringify(style(row)));
+  ok("the old name asks only for a 3em floor beside its arrow and grows to no more than its own width, so a new name beside it is never shrunk",
+    style(oldCell).flex === "1 0 calc(4em + 6px)" && style(oldCell).minWidth === 0 && style(oldCell).maxWidth === "max-content", JSON.stringify(style(oldCell)));
+  ok("the new name never grows, and shrinks only when it has a line to itself",
+    style(newGroup).flex === "0 1 auto" && style(newGroup).minWidth === 0, JSON.stringify(style(newGroup)));
+  ok("the arrow travels with the old name, so a new name on its own line has the row's whole width",
+    findDrawn(oldCell, (d) => d.type === "Text" && drawnText(d).text.join("") === "→").length === 1 &&
+    findDrawn(newGroup, (d) => d.type === "Text" && drawnText(d).text.join("") === "→").length === 0 &&
+    findDrawn(newGroup, (d) => d.type === "Text" && drawnText(d).text.join("").endsWith("_001.rw2")).length === 1);
+  ok("a cut-short old name ends where its text ends, so its arrow follows it with no gap",
+    style(oldText).flex === "0 1 auto" && style(oldText).minWidth === 0, JSON.stringify(style(oldText)));
+}
+
+/** A Windows-style folder: names are matched without regard to case, and a
+ *  file keeps the case it was created with until it is removed. */
+function caseInsensitiveDir(initial: Record<string, string>) {
+  const entries = new Map<string, { name: string; text: string }>(
+    Object.entries(initial).map(([name, text]) => [name.toLowerCase(), { name, text }]),
+  );
+  const dir = {
+    names: () => [...entries.values()].map((e) => e.name),
+    text: (name: string) => entries.get(name.toLowerCase())?.text,
+    async getFileHandle(name: string, opts?: { create?: boolean }) {
+      const key = name.toLowerCase();
+      if (!entries.has(key)) {
+        if (!opts?.create) throw new DOMException(`${name} not found`, "NotFoundError");
+        entries.set(key, { name, text: "" });
+      }
+      return {
+        async getFile() {
+          return { text: async () => entries.get(key)!.text };
+        },
+        async createWritable() {
+          let buf = "";
+          return {
+            async write(data: unknown) {
+              buf += typeof data === "string" ? data : new TextDecoder().decode(data as Uint8Array);
+            },
+            async close() {
+              entries.get(key)!.text = buf;
+            },
+          };
+        },
+      };
+    },
+    async removeEntry(name: string) {
+      if (!entries.delete(name.toLowerCase())) throw new DOMException(`${name} not found`, "NotFoundError");
+    },
+    async *keys() {
+      for (const e of entries.values()) yield e.name;
+    },
+  };
+  return dir as unknown as FileSystemDirectoryHandle & { names(): string[]; text(name: string): string | undefined };
+}
+
+/** A case-sensitive folder that can also be listed, as macOS and Linux disks are. */
+function listedDir(initial: Record<string, string>) {
+  const dir = fakeDir(initial);
+  return Object.assign(dir, {
+    async *keys() {
+      yield* dir.files.keys();
+    },
+  });
+}
+
+async function testCaseOnlyRenameCarriesSidecar(): Promise<void> {
+  console.log("Case-only rename carries the .xmp sidecar:");
+  const packet = upsertXmp(null, { meta: { artist: "Teapot" } });
+  const one = (id: string, oldName: string, newBase: string): RenamePlan => ({
+    items: [{ id, oldName, newName: `${newBase}${oldName.slice(oldName.lastIndexOf("."))}`, newBase, unchanged: false }],
+    duplicates: [],
+    needsTempPass: false,
+    unknownTokens: [],
+  });
+
+  const dir = caseInsensitiveDir({ "Teapot_002_jpg.xmp": packet });
+  renamingStore([fakePhoto({ id: "tp", filename: "Teapot_002.jpg", folder: "W", directoryHandle: dir })]);
+  const out = await applyRename(one("tp", "Teapot_002.jpg", "teapot_002"));
+  ok("no collision is reported against the sidecar itself", out.sidecars.length === 0, JSON.stringify(out.sidecars));
+  ok("the sidecar takes the new case", JSON.stringify(dir.names()) === JSON.stringify(["teapot_002_jpg.xmp"]), JSON.stringify(dir.names()));
+  ok("…and keeps its packet", readXmp(dir.text("teapot_002_jpg.xmp") ?? "").meta.artist === "Teapot");
+
+  const raw = caseInsensitiveDir({ "_dsc3615.xmp": packet });
+  renamingStore([fakePhoto({ id: "nf", filename: "_dsc3615.NEF", folder: "W", directoryHandle: raw })]);
+  const up = await applyRename(one("nf", "_dsc3615.NEF", "_DSC3615"));
+  ok("an uppercase rename carries it too", up.sidecars.length === 0 && JSON.stringify(raw.names()) === JSON.stringify(["_DSC3615.xmp"]), JSON.stringify([up.sidecars, raw.names()]));
+
+  const shared = caseInsensitiveDir({ "pair.xmp": packet });
+  renamingStore([
+    fakePhoto({ id: "pa", filename: "pair.ARW", folder: "W", directoryHandle: shared }),
+    fakePhoto({ id: "pb", filename: "pair.DNG", folder: "W", directoryHandle: shared }),
+  ]);
+  const sh = await applyRename(one("pa", "pair.ARW", "PAIR"));
+  ok("a sidecar another photo still uses keeps its packet", sh.sidecars.length === 0 && readXmp(shared.text("pair.xmp") ?? "").meta.artist === "Teapot", JSON.stringify([sh.sidecars, shared.names()]));
+
+  const sensitive = listedDir({ "Teapot_002_jpg.xmp": packet });
+  renamingStore([fakePhoto({ id: "cs", filename: "Teapot_002.jpg", folder: "C", directoryHandle: sensitive })]);
+  const cs = await applyRename(one("cs", "Teapot_002.jpg", "teapot_002"));
+  ok("on a case-sensitive disk the sidecar follows to the new case",
+    cs.sidecars.length === 0 && JSON.stringify([...sensitive.files.keys()]) === JSON.stringify(["teapot_002_jpg.xmp"]), JSON.stringify([cs.sidecars, [...sensitive.files.keys()]]));
+
+  const taken = listedDir({ "Teapot_002_jpg.xmp": packet, "teapot_002_jpg.xmp": "another file's packet" });
+  renamingStore([fakePhoto({ id: "tk", filename: "Teapot_002.jpg", folder: "C", directoryHandle: taken })]);
+  const blocked = await applyRename(one("tk", "Teapot_002.jpg", "teapot_002"));
+  ok("a separate file at the new case is still left alone and reported",
+    blocked.sidecars.length === 1 && taken.files.get("teapot_002_jpg.xmp") === "another file's packet" && taken.files.get("Teapot_002_jpg.xmp") === packet, JSON.stringify(blocked.sidecars));
+}
+
+function testRenamePreviewLayoutPreference(): void {
+  console.log("Rename preview layout preference:");
+  const host = panelHost([]);
+  activate(host.api);
+  const field = host.settingsSections.flatMap((s) => s.fields).find((f) => f.key === "rename.previewLayout");
+  ok("the preview layout is a registered preference", field?.type === "select" && field.default === "fit" &&
+    JSON.stringify(field.options?.map((o) => o.value)) === JSON.stringify(["fit", "stacked"]), JSON.stringify(field));
+
+  const style = (d: Drawn | undefined) => (d?.props?.style ?? {}) as Record<string, unknown>;
+  const newCell = (layout: string | null) => {
+    const h = panelHost([fakePhoto({ id: "pl", filename: "7E4A0650.CR3" })], { template: "{name}_{seq}" });
+    if (layout) h.api.settings.set("rename.previewLayout", layout);
+    initRuntime(h.api);
+    return findDrawn(previewList(RenameTab()), (d) => d.type === "div" && style(d).overflowWrap === "break-word")[0];
+  };
+  ok("by default a new name sits beside the old one when it fits", style(newCell(null)).flexBasis === undefined, JSON.stringify(style(newCell(null))));
+  ok("stacked puts every new name on its own line", style(newCell("stacked")).flexBasis === "100%", JSON.stringify(style(newCell("stacked"))));
+}
+
+function testGpsMinutesCarry(): void {
+  console.log("GPS minutes and seconds carry instead of reaching 60:");
+  const lon = decimalToDms(-123.1, "E", "W");
+  ok("123.1 W is 123° 6' 0\"", lon.ref === "W" && JSON.stringify(lon.pairs) === JSON.stringify([[123, 1], [6, 1], [0, 1000]]), JSON.stringify(lon));
+  const edge = decimalToDms(122.99999999, "E", "W");
+  ok("a value just under a whole degree rounds up to it", JSON.stringify(edge.pairs) === JSON.stringify([[123, 1], [0, 1], [0, 1000]]), JSON.stringify(edge));
+  for (const v of [49.25, -123.1, 0.0166666666, 12.999999, 179.9999999]) {
+    const { pairs } = decimalToDms(v, "N", "S");
+    const [d, m, s] = pairs.map(([n, den]) => n / den);
+    ok(`${v} stays in range and round-trips`, m < 60 && s < 60 && Math.abs(d + m / 60 + s / 3600 - Math.abs(v)) < 1e-6, JSON.stringify(pairs));
+  }
+  const packet = upsertXmp(null, { meta: { gpsLat: 49.999999999, gpsLon: -122.999999999 } });
+  const xmp = readXmp(packet).meta;
+  ok("XMP minutes never read 60", !packet.includes(",60.") && packet.includes("<exif:GPSLongitude>123,0.0000W</exif:GPSLongitude>") && packet.includes("<exif:GPSLatitude>50,0.0000N</exif:GPSLatitude>"), packet.match(/<exif:GPS[^>]*>[^<]*/g)?.join(" "));
+  ok("…and still read back", Math.abs((xmp.gpsLon ?? NaN) + 123) < 1e-4 && Math.abs((xmp.gpsLat ?? NaN) - 50) < 1e-4, JSON.stringify(xmp));
+}
+
+function testRenameButtonWithNothingToRename(): void {
+  console.log("Rename button with nothing to rename:");
+  const host = panelHost([fakePhoto({ id: "nb", filename: "IMG_1.JPG" })], { template: "{name}_{bogus}" });
+  initRuntime(host.api);
+  const label = drawnText(applyButton(RenameTab())).text.join("");
+  ok("reads \"Rename files\" with no double space", label === "Rename files", JSON.stringify(label));
+}
+
+/** A JPEG with no EXIF at all: SOI, an empty APP0, EOI. */
+function bareJpeg(): Uint8Array {
+  return new Uint8Array([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x02, 0xff, 0xd9]);
+}
+
+async function testNoOpApply(): Promise<void> {
+  console.log("A shift with nothing to shift writes and reports nothing:");
+  const file = fakeFile(bareJpeg());
+  const teapot = fakePhoto({ id: "tp", filename: "teapot.jpg", fileHandle: file.handle, directoryHandle: fakeDir(), exif: {} });
+  initRuntime(panelHost([teapot]).api);
+  const results = await applyMetadata([teapot], {}, { kind: "shift", seconds: -7200 });
+  ok("a photo with no capture time to shift is reported unchanged, not written",
+    results.length === 1 && results[0].ok && results[0].mode === "unchanged" && file.state.writes === 0, JSON.stringify(results));
+
+  const targets = [teapot];
+  const m = mountHost(MetadataTab);
+  const host = panelHost(targets, { react: m.react });
+  initRuntime(host.api);
+  m.render();
+  let tree = m.render();
+  (segmentedWith(tree, "shift")!.props!.onChange as (v: string) => void)("shift");
+  tree = m.render();
+  ok("a zero shift keeps Apply off", applyButton(tree).props?.disabled === true);
+  (segmentedWith(tree, "earlier")!.props!.onChange as (v: string) => void)("earlier");
+  (findDrawn(fieldNamed(tree, "Hours"), (d) => d.type === "NumberInput")[0].props!.onChange as (n: number) => void)(2);
+  tree = m.render();
+  await (applyButton(tree).props!.onClick as () => Promise<void>)();
+  const msg = String(lastNotice(host.notices)?.message);
+  ok("the notice doesn't claim a write", !msg.includes("Wrote 1") && msg.includes("no capture time"), msg);
+  ok("…and isn't a success", lastNotice(host.notices)?.tone === "warning", JSON.stringify(lastNotice(host.notices)));
+  ok("the file is untouched", file.state.writes === 0, String(file.state.writes));
+
+  targets.splice(0, 1, fakePhoto({ id: "next", filename: "next.jpg", fileHandle: fakeFile(bareJpeg()).handle, directoryHandle: fakeDir(), exif: {} }));
+  m.render();
+  tree = m.render();
+  (segmentedWith(tree, "shift")!.props!.onChange as (v: string) => void)("shift");
+  tree = m.render();
+  const hours = findDrawn(fieldNamed(tree, "Hours"), (d) => d.type === "NumberInput")[0]?.props?.value;
+  ok("the next selection starts from a zero shift", hours === 0, String(hours));
+  ok("…moving later", segmentedWith(tree, "earlier")?.props?.value === "later", String(segmentedWith(tree, "earlier")?.props?.value));
+}
+
+function testTemplateNameFits(): void {
+  console.log("Template name field at a narrow rail:");
+  initRuntime(panelHost([]).api);
+  const input = findDrawn(MetadataTab(), (d) => d.type === "TextInput" && d.props?.placeholder === "Template name")[0];
+  ok("the placeholder is short enough for the 200px rail", !!input);
+  ok("what Save keeps is a tooltip", String(input?.props?.title).includes("fields you filled in or changed"), String(input?.props?.title));
+}
+
 console.log("\nAdvanced EXIF Tools — verification\n");
 testTiffRoundtrip();
 testJpeg();
@@ -1083,5 +2313,37 @@ testTemplates();
 await testIptcApply();
 await testExportEmbed();
 testPanelSeams();
+await testPanelNotices();
+testPanelKit();
+testPanelText();
+testGridMenuShowsPanel();
+testExifDateInput();
+await testMetadataPanelFlow();
+testIptcGroupPicker();
+testPanelInset();
+testInspectorLook();
+testInspectorFormats();
+await testRenameCarriesSidecars();
+await testSubsecWarning();
+testGroupMarkerStaysOnItsLine();
+await testEdgeWhitespaceWritesInPlace();
+await testSignedEntry();
+await testTemplateSavesOnlyEdits();
+testRw2Inspector();
+testBinaryTags();
+testSubsecNeedsCaptureTime();
+testRenamePreviewKeepsNewName();
+testInspectorNameColumn();
+await testNumberRanges();
+testVersionTagsAndPanasonicIds();
+testRenamePreviewBreaks();
+testTemplateNameFits();
+testRenamePreviewRow();
+await testNoOpApply();
+await testCaseOnlyRenameCarriesSidecar();
+testRenamePreviewLayoutPreference();
+testGpsMinutesCarry();
+testRenameButtonWithNothingToRename();
+testNumberingClamps();
 console.log(`\n${passed} passed, ${failed} failed\n`);
 if (failed > 0) throw new Error(`${failed} checks failed`);

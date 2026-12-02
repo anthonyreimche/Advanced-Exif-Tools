@@ -3,8 +3,8 @@
 // parser and cached per photo for the session (capture subseconds never change
 // once shot; our own metadata writers don't touch these tags).
 
-import { parseTiff, getAscii } from "../metadata/tiff";
-import { findExifBase } from "../metadata/exif-read";
+import { getAscii } from "../metadata/tiff";
+import { readExifSections } from "../metadata/exif-read";
 import type { CatalogPhoto } from "../safelight";
 
 const TAG_SUBSEC = 0x9290;
@@ -20,9 +20,7 @@ const SCAN_BYTES = 1 << 20;
  *  buffer has none — including truncated or non-EXIF bytes. */
 export function extractSubsec(buf: Uint8Array): string {
   try {
-    const base = findExifBase(buf);
-    if (base < 0) return "";
-    const exif = parseTiff(buf, base)?.ifd0.exif;
+    const exif = readExifSections(buf).find((s) => s.ifd === "Exif")?.node;
     if (!exif) return "";
     return (
       getAscii(exif, TAG_SUBSEC_ORIGINAL) ??

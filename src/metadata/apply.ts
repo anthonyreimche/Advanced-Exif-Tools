@@ -6,7 +6,7 @@
 
 import { api } from "../rt";
 import type { CatalogPhoto } from "../safelight";
-import { type EditableMeta, type DateOp, resolveDate, decimalToDms, expandEdits } from "./model";
+import { type EditableMeta, type DateOp, resolveDate, decimalToDms, expandEdits, coordinateError } from "./model";
 import {
   parseTiff, serializeTiff, setAscii, getAscii, ensureExif, ensureGps, setRationals,
   type Tiff, type IfdNode,
@@ -30,7 +30,8 @@ const EXIF_MAKERNOTE = 0x927c;
 /** Catalogue records stored per relocatePhotos call. */
 const CATALOG_BATCH = 200;
 
-export type WriteMode = "in-place" | "sidecar";
+/** "unchanged": nothing applied to this photo, so nothing was written. */
+export type WriteMode = "in-place" | "sidecar" | "unchanged";
 
 export interface WriteResult {
   id: string;
@@ -89,7 +90,7 @@ function verifyTags(tiffBytes: Uint8Array, edits: EditableMeta, dateStr: string 
   const t = parseTiff(tiffBytes, 0);
   if (!t) return false;
   const check = (node: IfdNode | undefined, tag: number, want: string | undefined): boolean =>
-    !want || getAscii(node, tag) === want;
+    !want || (getAscii(node, tag) ?? "") === want.trim();
   if (edits.artist && !check(t.ifd0, IFD0_ARTIST, edits.artist)) return false;
   if (edits.copyright && !check(t.ifd0, IFD0_COPYRIGHT, edits.copyright)) return false;
   if (edits.description && !check(t.ifd0, IFD0_DESC, edits.description)) return false;
@@ -229,6 +230,82 @@ export async function writeSidecar(photo: CatalogPhoto, edits: EditableMeta, dat
   }
 }
 
+/** Whether the folder lists an entry under exactly `name`. The desktop folder
+ *  answers getFileHandle for any name, so listing is the only exact test. */
+async function hasEntry(dir: FileSystemDirectoryHandle, name: string): Promise<boolean> {
+  for await (const entry of dir.keys()) if (entry === name) return true;
+  return false;
+}
+
+/** Give a sidecar new letter case. A case-insensitive disk keeps a file's
+ *  case when it is rewritten, so the old entry is removed before the new name
+ *  is created, with the packet held in a temporary file meanwhile. */
+async function recaseSidecar(dir: FileSystemDirectoryHandle, from: string, to: string, text: string): Promise<void> {
+  const bytes = new TextEncoder().encode(text);
+  const why = (e: unknown) => (e instanceof Error ? e.message : String(e));
+  const temp = `__aet_case_${Date.now().toString(36)}_${to}`;
+  await writeBytes(await dir.getFileHandle(temp, { create: true }), bytes);
+  try {
+    await dir.removeEntry(from);
+  } catch (e) {
+    await dir.removeEntry(temp).catch(() => undefined);
+    throw new Error(`${from} couldn't be renamed to ${to} (${why(e)})`);
+  }
+  try {
+    await writeBytes(await dir.getFileHandle(to, { create: true }), bytes);
+  } catch (e) {
+    throw new Error(`${from} couldn't be renamed to ${to}, so its contents were left in ${temp} (${why(e)})`);
+  }
+  try {
+    await dir.removeEntry(temp);
+  } catch {
+    // The sidecar is already in place under its new name.
+  }
+}
+
+/** Keep a renamed photo's .xmp sidecar beside it: DSC.ARW → DSC_r.ARW moves
+ *  DSC.xmp to DSC_r.xmp, and a legacy DSC.ARW.xmp of ours to DSC_r.ARW.xmp (a
+ *  foreign legacy sidecar is never touched). A sidecar still named by another
+ *  photo in the folder (`siblings`: DSC.ARW beside DSC.DNG) is copied, not
+ *  moved. A case-only rename re-cases the sidecar. One already at the new
+ *  name belongs to another file, so both are left as they are and this throws
+ *  for the caller to report. */
+export async function carrySidecar(
+  dir: FileSystemDirectoryHandle,
+  oldFilename: string,
+  newFilename: string,
+  siblings: readonly string[],
+): Promise<void> {
+  const moves: { from: string; to: string; ownOnly: boolean }[] = [
+    { from: sidecarName(oldFilename), to: sidecarName(newFilename), ownOnly: false },
+  ];
+  const legacyFrom = legacySidecarName(oldFilename);
+  if (legacyFrom !== moves[0].from) moves.push({ from: legacyFrom, to: legacySidecarName(newFilename), ownOnly: true });
+
+  for (const { from, to, ownOnly } of moves) {
+    if (from === to) continue;
+    const text = await sidecarText(dir, from);
+    if (text === null || (ownOnly && !isOwnPacket(text))) continue;
+    const shared = siblings.some((f) => sidecarName(f) === from || legacySidecarName(f) === from);
+    const caseOnly = from.toLowerCase() === to.toLowerCase();
+    // On a case-insensitive disk `to` opens `from` itself, so only an entry
+    // listed under exactly `to` is another file.
+    const taken = caseOnly ? await hasEntry(dir, to) : (await sidecarText(dir, to)) !== null;
+    if (taken) throw new Error(`${to} already exists, so ${from} kept its name`);
+    if (caseOnly && !shared) {
+      await recaseSidecar(dir, from, to, text);
+      continue;
+    }
+    await writeBytes(await dir.getFileHandle(to, { create: true }), new TextEncoder().encode(text));
+    if (shared) continue;
+    try {
+      await dir.removeEntry(from);
+    } catch (e) {
+      throw new Error(`${from} was copied to ${to} but couldn't be removed (${e instanceof Error ? e.message : String(e)})`);
+    }
+  }
+}
+
 /** `current` with only the fields this tool edits changed on it. */
 function withEdits(current: CatalogPhoto, edits: EditableMeta, dateStr: string | null): CatalogPhoto {
   const exif = { ...current.exif };
@@ -291,6 +368,8 @@ export async function applyMetadata(
   dateOp: DateOp,
   onProgress?: (p: ApplyProgress) => void,
 ): Promise<WriteResult[]> {
+  const badCoordinates = coordinateError(edits);
+  if (badCoordinates) throw new Error(badCoordinates);
   const results: WriteResult[] = [];
   let pending: Written[] = [];
   let done = 0;
@@ -308,7 +387,8 @@ export async function applyMetadata(
       continue;
     }
     if (!fileEdit && !hasIptcEdit(own)) {
-      results.push({ id: photo.id, name: photo.filename, ok: true, mode: "in-place", reason: "No change" });
+      const reason = dateOp.kind === "shift" ? "no capture time to shift" : "nothing to change";
+      results.push({ id: photo.id, name: photo.filename, ok: true, mode: "unchanged", reason });
       done++;
       continue;
     }

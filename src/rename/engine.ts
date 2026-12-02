@@ -39,24 +39,37 @@ function splitExt(filename: string): { base: string; ext: string } {
     : { base: filename, ext: "" };
 }
 
-/** What core's naming reads from a photo. `subsecById` holds the EXIF
- *  subsecond digits harvested from the files (see rename/subsec.ts); the
- *  catalogue's own value is the fallback. */
+/** The subsecond digits {subsec} renders for `photo`: those harvested from its
+ *  file (see rename/subsec.ts), else the catalogue's. Empty when the catalogue
+ *  has no capture time, since the date tokens then fall back to the import
+ *  time and a real subsecond would sit on a made-up second. */
+export function subsecOf(photo: CatalogPhoto, subsecById?: ReadonlyMap<string, string>): string {
+  if (!photo.exif.dateTimeOriginal) return "";
+  return subsecById?.get(photo.id) || photo.exif.subSecTimeOriginal || "";
+}
+
+/** What core's naming reads from a photo. */
 function subjectOf(photo: CatalogPhoto, subsecById?: ReadonlyMap<string, string>): NameSubject {
-  const subsec = subsecById?.get(photo.id) || photo.exif.subSecTimeOriginal;
+  const subsec = subsecOf(photo, subsecById);
   return {
     filename: photo.filename,
-    exif: subsec ? { ...photo.exif, subSecTimeOriginal: subsec } : photo.exif,
+    exif: { ...photo.exif, subSecTimeOriginal: subsec || undefined },
     dateCreated: photo.dateCreated,
     folderName: photo.directoryHandle?.name || (photo.folder ? photo.folder.split("/").pop() ?? "" : ""),
   };
+}
+
+/** A whole step of at least 1, so {seq} never counts down or repeats. Options
+ *  saved before the Step field kept to its range can still hold 0 or less. */
+export function seqStepOf(v: number): number {
+  return Math.max(1, Math.trunc(v) || 1);
 }
 
 function nameOptions(index: number, opts: RenameOptions): NameOptions {
   return {
     index,
     seqStart: opts.seqStart,
-    seqStep: opts.seqStep,
+    seqStep: seqStepOf(opts.seqStep),
     seqPad: opts.seqPad,
     caseMode: opts.caseMode,
   };

@@ -9,29 +9,6 @@ function initRuntime(a) {
 }
 
 //#endregion
-//#region src/ui.tsx
-/** A muted status line: what the panel is waiting for or what it skipped. */
-function Status({ children }) {
-	return /* @__PURE__ */ React.createElement("div", { style: {
-		color: ui.tokens.textMuted,
-		fontSize: 11,
-		lineHeight: 1.4
-	} }, children);
-}
-/** A small inline notice used for warnings and result summaries. `tone` picks
-*  the accent colour without inventing new tokens. */
-function Notice({ tone = "info", children }) {
-	const color = tone === "warn" ? ui.tokens.rating : tone === "danger" ? ui.tokens.labelRed : tone === "ok" ? ui.tokens.labelGreen : ui.tokens.textSecondary;
-	return /* @__PURE__ */ React.createElement("div", { style: {
-		borderLeft: `2px solid ${color}`,
-		paddingLeft: 8,
-		color: ui.tokens.textSecondary,
-		fontSize: 12,
-		lineHeight: 1.5
-	} }, children);
-}
-
-//#endregion
 //#region src/rename/engine.ts
 const DEFAULT_OPTIONS = {
 	template: "{name}",
@@ -51,26 +28,37 @@ function splitExt(filename) {
 		ext: ""
 	};
 }
-/** What core's naming reads from a photo. `subsecById` holds the EXIF
-*  subsecond digits harvested from the files (see rename/subsec.ts); the
-*  catalogue's own value is the fallback. */
+/** The subsecond digits {subsec} renders for `photo`: those harvested from its
+*  file (see rename/subsec.ts), else the catalogue's. Empty when the catalogue
+*  has no capture time, since the date tokens then fall back to the import
+*  time and a real subsecond would sit on a made-up second. */
+function subsecOf(photo, subsecById) {
+	if (!photo.exif.dateTimeOriginal) return "";
+	return subsecById?.get(photo.id) || photo.exif.subSecTimeOriginal || "";
+}
+/** What core's naming reads from a photo. */
 function subjectOf(photo, subsecById) {
-	const subsec = subsecById?.get(photo.id) || photo.exif.subSecTimeOriginal;
+	const subsec = subsecOf(photo, subsecById);
 	return {
 		filename: photo.filename,
-		exif: subsec ? {
+		exif: {
 			...photo.exif,
-			subSecTimeOriginal: subsec
-		} : photo.exif,
+			subSecTimeOriginal: subsec || void 0
+		},
 		dateCreated: photo.dateCreated,
 		folderName: photo.directoryHandle?.name || (photo.folder ? photo.folder.split("/").pop() ?? "" : "")
 	};
+}
+/** A whole step of at least 1, so {seq} never counts down or repeats. Options
+*  saved before the Step field kept to its range can still hold 0 or less. */
+function seqStepOf(v) {
+	return Math.max(1, Math.trunc(v) || 1);
 }
 function nameOptions(index, opts) {
 	return {
 		index,
 		seqStart: opts.seqStart,
-		seqStep: opts.seqStep,
+		seqStep: seqStepOf(opts.seqStep),
 		seqPad: opts.seqPad,
 		caseMode: opts.caseMode
 	};
@@ -181,15 +169,26 @@ var Reader = class {
 		return this.view.getUint32(this.base + off, this.little);
 	}
 };
-/** Parse a TIFF starting at `base` inside `buf`. Returns null if not a TIFF. */
-function parseTiff(buf, base = 0) {
+const TIFF_MAGIC = 42;
+/** Header magics of TIFF-structured RAW formats that aren't TIFF on paper:
+*  Panasonic RW2 ("IIU"), Olympus ORF ("IIRO", "IIRS"). Read-only: the writers
+*  never take these for a TIFF they could rewrite. */
+const RAW_TIFF_MAGIC = [
+	85,
+	20306,
+	21330
+];
+/** Parse a TIFF starting at `base` inside `buf`. Returns null if not a TIFF,
+*  or, with `rawMagic`, a TIFF-structured RAW. */
+function parseTiff(buf, base = 0, { rawMagic = false } = {}) {
 	const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
 	if (base + 8 > buf.byteLength) return null;
 	const bomBE = view.getUint16(base, false);
 	const little = bomBE === 18761;
 	if (!little && bomBE !== 19789) return null;
 	const r = new Reader(view, base, little);
-	if (r.u16(2) !== 42) return null;
+	const magic = r.u16(2);
+	if (magic !== TIFF_MAGIC && !(rawMagic && RAW_TIFF_MAGIC.includes(magic))) return null;
 	const state = { complex: false };
 	const ifd0 = readIfd(buf, r, r.u32(4), 0, state);
 	if (!ifd0) return null;
@@ -512,14 +511,11 @@ function u32Bytes(n, little) {
 
 //#endregion
 //#region src/metadata/exif-read.ts
-/** Locate the TIFF header a format's EXIF lives in: byte 0 for TIFF/RAW-TIFF,
-*  or just past "Exif\0\0" in a JPEG APP1. Returns -1 when there's no EXIF. */
-function findExifBase(buf) {
-	if (buf.length < 4) return -1;
-	const head = buf[0] << 8 | buf[1];
-	if (head === 18761 || head === 19789) return 0;
-	if (head !== 65496) return -1;
-	let off = 2;
+/** The TIFF header inside a JPEG's "Exif\0\0" APP1, scanning markers from the
+*  SOI at `soi`; -1 when there is none. */
+function jpegExifBase(buf, soi) {
+	if (soi < 0 || soi + 4 > buf.length || buf[soi] !== 255 || buf[soi + 1] !== 216) return -1;
+	let off = soi + 2;
 	while (off + 4 <= buf.length) {
 		if (buf[off] !== 255) break;
 		const marker = buf[off + 1];
@@ -532,6 +528,143 @@ function findExifBase(buf) {
 		off += 2 + len;
 	}
 	return -1;
+}
+function startsWithAscii(buf, at, text) {
+	if (at + text.length > buf.length) return false;
+	for (let i = 0; i < text.length; i++) if (buf[at + i] !== text.charCodeAt(i)) return false;
+	return true;
+}
+const u32be = (buf, at) => (buf[at] << 24 | buf[at + 1] << 16 | buf[at + 2] << 8 | buf[at + 3]) >>> 0;
+/** A Fujifilm RAF keeps its EXIF in the preview JPEG whose offset sits,
+*  big-endian, at byte 84 of the header. */
+function rafExifBase(buf) {
+	if (!startsWithAscii(buf, 0, "FUJIFILMCCD-RAW") || buf.length < 92) return -1;
+	return jpegExifBase(buf, u32be(buf, 84));
+}
+/** Locate the TIFF header a format's EXIF lives in: byte 0 for TIFF and
+*  TIFF-structured RAW, just past "Exif\0\0" in a JPEG APP1, or in a RAF's
+*  preview JPEG. Returns -1 when there's no EXIF (a CR3 keeps several TIFFs;
+*  see readExifSections). */
+function findExifBase(buf) {
+	if (buf.length < 4) return -1;
+	const head = buf[0] << 8 | buf[1];
+	if (head === 18761 || head === 19789) return 0;
+	if (head === 65496) return jpegExifBase(buf, 0);
+	return rafExifBase(buf);
+}
+/** The ISO BMFF boxes between `from` and `to`. A box running past the bytes
+*  read is clamped, so a capped read still reaches the boxes it holds. */
+function boxes(buf, from, to) {
+	const out = [];
+	let off = from;
+	while (off + 8 <= to) {
+		let size = u32be(buf, off);
+		let header = 8;
+		if (size === 1) {
+			if (off + 16 > to) break;
+			size = u32be(buf, off + 8) * 2 ** 32 + u32be(buf, off + 12);
+			header = 16;
+		} else if (size === 0) size = to - off;
+		if (size < header) break;
+		const type = String.fromCharCode(buf[off + 4], buf[off + 5], buf[off + 6], buf[off + 7]);
+		out.push({
+			type,
+			start: off + header,
+			end: Math.min(off + size, to)
+		});
+		off += size;
+	}
+	return out;
+}
+const CANON_UUID = [
+	133,
+	192,
+	182,
+	135,
+	130,
+	15,
+	17,
+	224,
+	129,
+	17,
+	244,
+	206,
+	70,
+	43,
+	106,
+	72
+];
+/** A Canon CR3 (ISO BMFF, brand "crx ") stores IFD0, the Exif IFD and the GPS
+*  IFD as separate TIFFs in the CMT1, CMT2 and CMT4 boxes of moov's Canon uuid
+*  box. Null when `buf` isn't a CR3. */
+function cr3Sections(buf) {
+	if (!startsWithAscii(buf, 4, "ftyp") || !startsWithAscii(buf, 8, "crx ")) return null;
+	const out = [];
+	const moov = boxes(buf, 0, buf.length).find((b) => b.type === "moov");
+	if (!moov) return out;
+	const canon = boxes(buf, moov.start, moov.end).find((b) => b.type === "uuid" && CANON_UUID.every((v, i) => buf[b.start + i] === v));
+	if (!canon) return out;
+	const slots = {
+		CMT1: "IFD0",
+		CMT2: "Exif",
+		CMT4: "GPS"
+	};
+	for (const b of boxes(buf, canon.start + CANON_UUID.length, canon.end)) {
+		const ifd = slots[b.type];
+		if (!ifd) continue;
+		const tiff = parseTiff(buf.subarray(b.start, b.end), 0);
+		if (!tiff) continue;
+		out.push({
+			ifd,
+			node: tiff.ifd0,
+			little: tiff.little
+		});
+		if (ifd === "Exif" && tiff.ifd0.interop) out.push({
+			ifd: "Interop",
+			node: tiff.ifd0.interop,
+			little: tiff.little
+		});
+	}
+	return out;
+}
+/** Every EXIF IFD in `buf`, for JPEG, TIFF, TIFF-structured RAW (NEF, ARW,
+*  DNG, RW2, ORF…), Fujifilm RAF and Canon CR3. Empty when there is none. */
+function readExifSections(buf) {
+	const cr3 = cr3Sections(buf);
+	if (cr3) return cr3;
+	const base = findExifBase(buf);
+	if (base < 0) return [];
+	const tiff = parseTiff(buf, base, { rawMagic: true });
+	if (!tiff) return [];
+	const { ifd0, little } = tiff;
+	const out = [{
+		ifd: "IFD0",
+		node: ifd0,
+		little,
+		...little && buf[base + 2] === 85 && buf[base + 3] === 0 ? { dialect: "panasonic" } : {}
+	}];
+	if (ifd0.exif) out.push({
+		ifd: "Exif",
+		node: ifd0.exif,
+		little
+	});
+	if (ifd0.gps) out.push({
+		ifd: "GPS",
+		node: ifd0.gps,
+		little
+	});
+	const interop = ifd0.interop ?? ifd0.exif?.interop;
+	if (interop) out.push({
+		ifd: "Interop",
+		node: interop,
+		little
+	});
+	if (ifd0.next) out.push({
+		ifd: "IFD1",
+		node: ifd0.next,
+		little
+	});
+	return out;
 }
 const TYPE_NAME = {
 	1: "BYTE",
@@ -548,11 +681,16 @@ const TYPE_NAME = {
 	12: "DOUBLE"
 };
 const BASE_TAGS = {
+	254: "NewSubfileType",
+	255: "SubfileType",
 	256: "ImageWidth",
 	257: "ImageLength",
 	258: "BitsPerSample",
 	259: "Compression",
 	262: "PhotometricInterpretation",
+	263: "Thresholding",
+	266: "FillOrder",
+	269: "DocumentName",
 	270: "ImageDescription",
 	271: "Make",
 	272: "Model",
@@ -561,43 +699,106 @@ const BASE_TAGS = {
 	277: "SamplesPerPixel",
 	278: "RowsPerStrip",
 	279: "StripByteCounts",
+	280: "MinSampleValue",
+	281: "MaxSampleValue",
 	282: "XResolution",
 	283: "YResolution",
+	284: "PlanarConfiguration",
 	296: "ResolutionUnit",
+	301: "TransferFunction",
 	305: "Software",
 	306: "DateTime",
 	315: "Artist",
+	316: "HostComputer",
+	317: "Predictor",
 	318: "WhitePoint",
 	319: "PrimaryChromaticities",
+	320: "ColorMap",
+	322: "TileWidth",
+	323: "TileLength",
+	324: "TileOffsets",
+	325: "TileByteCounts",
+	330: "SubIFDs",
+	338: "ExtraSamples",
+	339: "SampleFormat",
 	513: "ThumbnailOffset",
 	514: "ThumbnailLength",
 	529: "YCbCrCoefficients",
+	530: "YCbCrSubSampling",
 	531: "YCbCrPositioning",
 	532: "ReferenceBlackWhite",
+	700: "XMP",
+	18246: "Rating",
+	18249: "RatingPercent",
+	33421: "CFARepeatPatternDim",
+	33422: "CFAPattern",
 	33432: "Copyright",
+	33723: "IPTC-NAA",
+	34377: "PhotoshopSettings",
 	34665: "ExifIFD",
+	34675: "ICCProfile",
 	34853: "GPSIFD",
+	37398: "TIFF-EPStandardID",
+	37399: "SensingMethod",
 	40965: "InteropIFD",
-	50341: "PrintIM"
+	50341: "PrintIM",
+	50706: "DNGVersion",
+	50707: "DNGBackwardVersion",
+	50708: "UniqueCameraModel",
+	50709: "LocalizedCameraModel",
+	50710: "CFAPlaneColor",
+	50711: "CFALayout",
+	50712: "LinearizationTable",
+	50713: "BlackLevelRepeatDim",
+	50714: "BlackLevel",
+	50717: "WhiteLevel",
+	50718: "DefaultScale",
+	50719: "DefaultCropOrigin",
+	50720: "DefaultCropSize",
+	50721: "ColorMatrix1",
+	50722: "ColorMatrix2",
+	50723: "CameraCalibration1",
+	50724: "CameraCalibration2",
+	50727: "AnalogBalance",
+	50728: "AsShotNeutral",
+	50730: "BaselineExposure",
+	50731: "BaselineNoise",
+	50732: "BaselineSharpness",
+	50734: "LinearResponseLimit",
+	50735: "CameraSerialNumber",
+	50736: "DNGLensInfo",
+	50738: "AntiAliasStrength",
+	50740: "DNGPrivateData",
+	50778: "CalibrationIlluminant1",
+	50779: "CalibrationIlluminant2",
+	50829: "ActiveArea",
+	50936: "ProfileName",
+	50941: "ProfileEmbedPolicy",
+	50964: "ForwardMatrix1",
+	50965: "ForwardMatrix2"
 };
 const EXIF_TAGS = {
 	33434: "ExposureTime",
 	33437: "FNumber",
 	34850: "ExposureProgram",
+	34852: "SpectralSensitivity",
 	34855: "ISO",
+	34856: "OECF",
 	34864: "SensitivityType",
+	34865: "StandardOutputSensitivity",
 	34866: "RecommendedExposureIndex",
+	34867: "ISOSpeed",
 	36864: "ExifVersion",
 	36867: "DateTimeOriginal",
 	36868: "DateTimeDigitized",
 	36880: "OffsetTime",
 	36881: "OffsetTimeOriginal",
+	36882: "OffsetTimeDigitized",
 	37121: "ComponentsConfiguration",
-	37520: "SubSecTime",
-	37521: "SubSecTimeOriginal",
-	37522: "SubSecTimeDigitized",
+	37122: "CompressedBitsPerPixel",
 	37377: "ShutterSpeedValue",
 	37378: "ApertureValue",
+	37379: "BrightnessValue",
 	37380: "ExposureBias",
 	37381: "MaxApertureValue",
 	37382: "SubjectDistance",
@@ -605,27 +806,57 @@ const EXIF_TAGS = {
 	37384: "LightSource",
 	37385: "Flash",
 	37386: "FocalLength",
+	37396: "SubjectArea",
 	37500: "MakerNote",
 	37510: "UserComment",
+	37520: "SubSecTime",
+	37521: "SubSecTimeOriginal",
+	37522: "SubSecTimeDigitized",
+	37888: "AmbientTemperature",
+	37889: "Humidity",
+	37890: "Pressure",
+	37891: "WaterDepth",
+	37892: "Acceleration",
+	37893: "CameraElevationAngle",
 	40960: "FlashpixVersion",
 	40961: "ColorSpace",
 	40962: "PixelXDimension",
 	40963: "PixelYDimension",
+	40964: "RelatedSoundFile",
 	40965: "InteropIFD",
+	41483: "FlashEnergy",
+	41486: "FocalPlaneXResolution",
+	41487: "FocalPlaneYResolution",
+	41488: "FocalPlaneResolutionUnit",
+	41492: "SubjectLocation",
+	41493: "ExposureIndex",
+	41495: "SensingMethod",
+	41728: "FileSource",
+	41729: "SceneType",
+	41730: "CFAPattern",
+	41985: "CustomRendered",
 	41986: "ExposureMode",
 	41987: "WhiteBalance",
 	41988: "DigitalZoomRatio",
 	41989: "FocalLengthIn35mm",
 	41990: "SceneCaptureType",
+	41991: "GainControl",
 	41992: "Contrast",
 	41993: "Saturation",
 	41994: "Sharpness",
+	41995: "DeviceSettingDescription",
+	41996: "SubjectDistanceRange",
 	42016: "ImageUniqueID",
+	42032: "CameraOwnerName",
 	42033: "BodySerialNumber",
 	42034: "LensInfo",
 	42035: "LensMake",
 	42036: "LensModel",
-	42037: "LensSerialNumber"
+	42037: "LensSerialNumber",
+	42080: "CompositeImage",
+	42081: "SourceImageCount",
+	42082: "SourceExposureTimes",
+	42240: "Gamma"
 };
 const GPS_TAGS = {
 	0: "GPSVersionID",
@@ -636,45 +867,166 @@ const GPS_TAGS = {
 	5: "GPSAltitudeRef",
 	6: "GPSAltitude",
 	7: "GPSTimeStamp",
+	8: "GPSSatellites",
+	9: "GPSStatus",
+	10: "GPSMeasureMode",
+	11: "GPSDOP",
+	12: "GPSSpeedRef",
+	13: "GPSSpeed",
+	14: "GPSTrackRef",
+	15: "GPSTrack",
+	16: "GPSImgDirectionRef",
+	17: "GPSImgDirection",
 	18: "GPSMapDatum",
-	29: "GPSDateStamp"
+	19: "GPSDestLatitudeRef",
+	20: "GPSDestLatitude",
+	21: "GPSDestLongitudeRef",
+	22: "GPSDestLongitude",
+	23: "GPSDestBearingRef",
+	24: "GPSDestBearing",
+	25: "GPSDestDistanceRef",
+	26: "GPSDestDistance",
+	27: "GPSProcessingMethod",
+	28: "GPSAreaInformation",
+	29: "GPSDateStamp",
+	30: "GPSDifferential",
+	31: "GPSHPositioningError"
 };
 const INTEROP_TAGS = {
 	1: "InteroperabilityIndex",
-	2: "InteroperabilityVersion"
+	2: "InteroperabilityVersion",
+	4096: "RelatedImageFileFormat",
+	4097: "RelatedImageWidth",
+	4098: "RelatedImageLength"
 };
-function nameFor(ifd, tag) {
-	return (ifd === "Exif" ? EXIF_TAGS : ifd === "GPS" ? GPS_TAGS : ifd === "Interop" ? INTEROP_TAGS : BASE_TAGS)[tag] ?? `Tag 0x${tag.toString(16).padStart(4, "0")}`;
+const PANASONIC_TAGS = {
+	1: "PanasonicRawVersion",
+	2: "SensorWidth",
+	3: "SensorHeight",
+	4: "SensorTopBorder",
+	5: "SensorLeftBorder",
+	6: "SensorBottomBorder",
+	7: "SensorRightBorder",
+	8: "SamplesPerPixel",
+	9: "CFAPattern",
+	10: "BitsPerSample",
+	11: "Compression",
+	14: "LinearityLimitRed",
+	15: "LinearityLimitGreen",
+	16: "LinearityLimitBlue",
+	17: "RedBalance",
+	18: "BlueBalance",
+	19: "WBInfo",
+	23: "ISO",
+	24: "HighISOMultiplierRed",
+	25: "HighISOMultiplierGreen",
+	26: "HighISOMultiplierBlue",
+	27: "NoiseReductionParams",
+	28: "BlackLevelRed",
+	29: "BlackLevelGreen",
+	30: "BlackLevelBlue",
+	36: "WBRedLevel",
+	37: "WBGreenLevel",
+	38: "WBBlueLevel",
+	39: "WBInfo2",
+	45: "RawFormat",
+	46: "JpgFromRaw",
+	47: "CropTop",
+	48: "CropLeft",
+	49: "CropBottom",
+	50: "CropRight",
+	55: "ISO",
+	280: "RawDataOffset",
+	281: "DistortionInfo",
+	284: "Gamma",
+	288: "CameraIFD",
+	289: "Multishot",
+	295: "JpgFromRaw2"
+};
+const panasonicPrivate = (tag) => tag < 254 || tag >= 280 && tag <= 295;
+/** The tag's name in the IFD it sits in, or "Tag 0x…". */
+function tagName(ifd, tag, dialect) {
+	return (dialect === "panasonic" && ifd === "IFD0" && panasonicPrivate(tag) ? PANASONIC_TAGS[tag] : ifd === "GPS" ? GPS_TAGS[tag] : ifd === "Interop" ? INTEROP_TAGS[tag] : ifd === "Exif" ? EXIF_TAGS[tag] ?? BASE_TAGS[tag] : BASE_TAGS[tag] ?? EXIF_TAGS[tag]) ?? `Tag 0x${tag.toString(16).padStart(4, "0")}`;
 }
-function formatValue(t, little) {
+/** Embedded blobs shown by size rather than as a hex run. */
+const BLOB_TAGS = {
+	700: "XMP packet",
+	33723: "IPTC-IIM",
+	34377: "Photoshop data",
+	34675: "ICC profile",
+	37500: "maker note",
+	50341: "PrintIM"
+};
+const PANASONIC_BLOBS = {
+	46: "JPEG preview",
+	295: "JPEG preview"
+};
+/** UNDEFINED tags whose bytes are a version in ASCII digits, such as "0231". */
+const VERSION_TAGS = /* @__PURE__ */ new Set([
+	"ExifVersion",
+	"FlashpixVersion",
+	"InteroperabilityVersion",
+	"PanasonicRawVersion"
+]);
+const printable = (b) => b.length > 0 && b.every((x) => x >= 32 && x <= 126);
+const TAG_USER_COMMENT = 37510;
+/** Byte runs longer than this show by size, with their head in the tooltip. */
+const INLINE_BYTES = 16;
+const DETAIL_BYTES = 32;
+const hex = (b) => Array.from(b, (x) => x.toString(16).padStart(2, "0")).join(" ");
+function asciiText(b) {
+	let end = b.length;
+	while (end > 0 && b[end - 1] === 0) end--;
+	return new TextDecoder("utf-8").decode(b.subarray(0, end)).trim();
+}
+/** UserComment's text after its 8-byte character-code prefix, or null when
+*  the prefix names a code this doesn't read (JIS). */
+function userComment(b, little) {
+	if (b.length < 8) return null;
+	const code = String.fromCharCode(...b.subarray(0, 8));
+	const body = b.subarray(8);
+	if (code === "ASCII\0\0\0" || code === "\0".repeat(8)) return asciiText(body);
+	if (code === "UNICODE\0") {
+		const even = body.subarray(0, body.length - body.length % 2);
+		return new TextDecoder(little ? "utf-16le" : "utf-16be").decode(even).replace(/\0+$/, "").trim();
+	}
+	return null;
+}
+function formatValue(t, little, ifd, dialect) {
 	const b = t.bytes;
-	if (!b) return t.tag === 273 || t.tag === 513 ? "(image data)" : "";
+	if (!b) return { value: t.tag === 273 || t.tag === 513 ? "(image data)" : "" };
+	const blob = dialect === "panasonic" && ifd === "IFD0" && PANASONIC_BLOBS[t.tag] || BLOB_TAGS[t.tag];
+	if (blob) return { value: `(${blob}, ${t.count} bytes)` };
+	if (t.tag === TAG_USER_COMMENT && t.type === 7) {
+		const text = userComment(b, little);
+		if (text !== null) return { value: text };
+	}
+	if (t.type === 7 && VERSION_TAGS.has(tagName(ifd, t.tag, dialect)) && printable(b.subarray(0, t.count))) return { value: asciiText(b.subarray(0, t.count)) };
 	const dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
 	const cap = 16;
+	const list = (out, n) => ({ value: out.join(", ") + (t.count > n ? " …" : "") });
 	switch (t.type) {
-		case 2: {
-			let end = b.length;
-			while (end > 0 && b[end - 1] === 0) end--;
-			return new TextDecoder("utf-8").decode(b.subarray(0, end)).trim();
-		}
+		case 2: return { value: asciiText(b) };
 		case 1:
-		case 7: {
-			const n = Math.min(t.count, 64);
-			return Array.from(b.subarray(0, n), (x) => x.toString(16).padStart(2, "0")).join(" ") + (t.count > n ? " …" : "");
-		}
+		case 7:
+			if (t.count <= INLINE_BYTES) return { value: hex(b.subarray(0, t.count)) };
+			return {
+				value: `(${t.count} bytes)`,
+				detail: `${hex(b.subarray(0, DETAIL_BYTES))} …`
+			};
 		case 3:
 		case 8: {
 			const n = Math.min(t.count, cap);
 			const out = [];
 			for (let i = 0; i < n; i++) out.push(t.type === 8 ? dv.getInt16(i * 2, little) : dv.getUint16(i * 2, little));
-			return out.join(", ") + (t.count > n ? " …" : "");
+			return list(out, n);
 		}
 		case 4:
 		case 9: {
 			const n = Math.min(t.count, cap);
 			const out = [];
 			for (let i = 0; i < n; i++) out.push(t.type === 9 ? dv.getInt32(i * 4, little) : dv.getUint32(i * 4, little));
-			return out.join(", ") + (t.count > n ? " …" : "");
+			return list(out, n);
 		}
 		case 5:
 		case 10: {
@@ -685,37 +1037,23 @@ function formatValue(t, little) {
 				const den = t.type === 10 ? dv.getInt32(i * 8 + 4, little) : dv.getUint32(i * 8 + 4, little);
 				out.push(den === 0 ? `${num}/0` : Number.isInteger(num / den) ? `${num / den}` : `${num}/${den}`);
 			}
-			return out.join(", ") + (t.count > n ? " …" : "");
+			return list(out, n);
 		}
-		default: return `(${TYPE_NAME[t.type] ?? t.type} ×${t.count})`;
+		default: return { value: `(${TYPE_NAME[t.type] ?? t.type} ×${t.count})` };
 	}
-}
-function dumpIfd(node, ifd, little, out) {
-	if (!node) return;
-	const rows = node.tags.map((t) => ({
-		tag: t.tag,
-		name: nameFor(ifd, t.tag),
-		value: formatValue(t, little)
-	})).sort((a, b) => a.tag - b.tag);
-	for (const r of rows) out.push({
-		ifd,
-		tag: r.tag,
-		name: r.name,
-		value: r.value
-	});
 }
 /** Decode every kept tag from `buf` into a grouped, human-readable list. */
 function readAllTags(buf) {
-	const base = findExifBase(buf);
-	if (base < 0) return [];
-	const tiff = parseTiff(buf, base);
-	if (!tiff) return [];
 	const out = [];
-	dumpIfd(tiff.ifd0, "IFD0", tiff.little, out);
-	dumpIfd(tiff.ifd0.exif, "Exif", tiff.little, out);
-	dumpIfd(tiff.ifd0.gps, "GPS", tiff.little, out);
-	dumpIfd(tiff.ifd0.interop, "Interop", tiff.little, out);
-	dumpIfd(tiff.ifd0.next, "IFD1", tiff.little, out);
+	for (const { ifd, node, little, dialect } of readExifSections(buf)) {
+		const rows = node.tags.map((t) => ({
+			ifd,
+			tag: t.tag,
+			name: tagName(ifd, t.tag, dialect),
+			...formatValue(t, little, ifd, dialect)
+		})).sort((a, b) => a.tag - b.tag);
+		out.push(...rows);
+	}
 	return out;
 }
 
@@ -730,9 +1068,7 @@ const SCAN_BYTES = 1 << 20;
 *  buffer has none — including truncated or non-EXIF bytes. */
 function extractSubsec(buf) {
 	try {
-		const base = findExifBase(buf);
-		if (base < 0) return "";
-		const exif = parseTiff(buf, base)?.ifd0.exif;
+		const exif = readExifSections(buf).find((s) => s.ifd === "Exif")?.node;
 		if (!exif) return "";
 		return getAscii(exif, TAG_SUBSEC_ORIGINAL) ?? getAscii(exif, TAG_SUBSEC_DIGITIZED) ?? getAscii(exif, TAG_SUBSEC) ?? "";
 	} catch {
@@ -772,349 +1108,22 @@ async function harvestSubsec(photos) {
 }
 
 //#endregion
-//#region src/rename/apply.ts
-async function rename(id, base) {
-	const r = await api.catalog.renamePhoto(id, base);
-	return r.ok ? {
-		ok: true,
-		filename: r.filename
-	} : {
-		ok: false,
-		reason: r.reason
-	};
-}
-async function applyRename(plan, onProgress) {
-	const active = plan.items.filter((it) => !it.skip && !it.unchanged);
-	const outcome = {
-		renamed: 0,
-		skipped: plan.items.filter((it) => it.skip).map((it) => ({
-			name: it.oldName,
-			reason: it.skip
-		})),
-		failed: []
-	};
-	const total = active.length;
-	let done = 0;
-	const report = (current) => onProgress?.({
-		done,
-		total,
-		current
-	});
-	const nonce = Date.now().toString(36);
-	if (plan.needsTempPass) {
-		const staged = /* @__PURE__ */ new Map();
-		for (let i = 0; i < active.length; i++) {
-			const it = active[i];
-			const tempBase = `__aet_${nonce}_${i}`;
-			const r = await rename(it.id, tempBase);
-			if (r.ok) staged.set(it.id, r.filename ?? tempBase);
-			else outcome.failed.push({
-				name: it.oldName,
-				reason: r.reason ?? "Rename failed."
-			});
-		}
-		for (const it of active) {
-			const tempName = staged.get(it.id);
-			if (tempName === void 0) continue;
-			report(it.newName);
-			const r = await rename(it.id, it.newBase);
-			if (r.ok) outcome.renamed++;
-			else {
-				const origBase = it.oldName.replace(/\.[^.]+$/, "");
-				const restored = await rename(it.id, origBase);
-				const reason = r.reason ?? "Rename failed.";
-				outcome.failed.push({
-					name: it.oldName,
-					reason: restored.ok ? reason : `${reason} Restoring the name failed too, so it was left as ${tempName}.`
-				});
-			}
-			done++;
-		}
-	} else for (const it of active) {
-		report(it.newName);
-		const r = await rename(it.id, it.newBase);
-		if (r.ok) outcome.renamed++;
-		else outcome.failed.push({
-			name: it.oldName,
-			reason: r.reason ?? "Rename failed."
-		});
-		done++;
-	}
-	report("");
-	return outcome;
-}
-
-//#endregion
-//#region src/rename/RenameTab.tsx
-const BUILTIN_PRESETS = [
-	{
-		name: "Original name",
-		opts: {
-			...DEFAULT_OPTIONS,
-			template: "{name}"
-		}
-	},
-	{
-		name: "Name + number",
-		opts: {
-			...DEFAULT_OPTIONS,
-			template: "{name}_{seq}"
-		}
-	},
-	{
-		name: "Date + number",
-		opts: {
-			...DEFAULT_OPTIONS,
-			template: "{date}_{seq}"
-		}
-	},
-	{
-		name: "Timestamp + subseconds",
-		opts: {
-			...DEFAULT_OPTIONS,
-			template: "{yyyy}{mon}{day}_{hour}{min}{sec}.{subsec}"
-		}
-	},
-	{
-		name: "Year-month + number",
-		opts: {
-			...DEFAULT_OPTIONS,
-			template: "{yyyy}-{mon}_{seq}"
-		}
-	},
-	{
-		name: "Camera + number",
-		opts: {
-			...DEFAULT_OPTIONS,
-			template: "{model}_{seq}"
-		}
-	}
-];
-const OPTS_KEY = "rename.options";
-const PRESETS_KEY = "rename.presets";
-const PREVIEW_LIMIT = 8;
-function RenameTab() {
-	const { Button, TextInput, NumberInput, SegmentedControl, Select, Section, Field, Row, Stack, ProgressBar, tokens } = ui;
-	const targets = api.catalog.useTargetPhotos();
-	const [opts, setOpts] = React.useState(() => api.settings.get(OPTS_KEY, DEFAULT_OPTIONS));
-	const [userPresets, setUserPresets] = React.useState(() => api.settings.get(PRESETS_KEY, []));
-	const [applying, setApplying] = React.useState(false);
-	const [prog, setProg] = React.useState(null);
-	const [summary, setSummary] = React.useState(null);
-	const [presetName, setPresetName] = React.useState("");
-	const set = (patch) => {
-		setOpts((prev) => {
-			const next = {
-				...prev,
-				...patch
-			};
-			api.settings.set(OPTS_KEY, next);
-			return next;
-		});
-		setSummary(null);
-	};
-	const wantsSubsec = templateUsesSubsec(opts.template);
-	const [subsecTick, setSubsecTick] = React.useState(0);
-	const readingSubsec = wantsSubsec && missingSubsec(targets).length > 0;
-	React.useEffect(() => {
-		if (!wantsSubsec) return;
-		const missing = missingSubsec(targets);
-		if (!missing.length) return;
-		let live = true;
-		harvestSubsec(missing).then(() => {
-			if (live) setSubsecTick((t) => t + 1);
-		});
-		return () => {
-			live = false;
-		};
-	}, [wantsSubsec, targets]);
-	const plan = React.useMemo(() => planRename(targets, opts, subsecMap()), [
-		targets,
-		opts,
-		subsecTick
-	]);
-	const active = plan.items.filter((it) => !it.skip && !it.unchanged);
-	const skipped = plan.items.filter((it) => it.skip);
-	const noSubsecData = wantsSubsec && !readingSubsec && targets.length > 0 && targets.every((p) => !subsecMap().get(p.id));
-	const canApply = targets.length > 0 && active.length > 0 && plan.duplicates.length === 0 && !applying && !readingSubsec;
-	const insertToken = (t) => set({ template: opts.template + t });
-	const savePreset = () => {
-		const name = presetName.trim();
-		if (!name) return;
-		const next = [...userPresets.filter((p) => p.name !== name), {
-			name,
-			opts
-		}];
-		setUserPresets(next);
-		api.settings.set(PRESETS_KEY, next);
-	};
-	const deletePreset = () => {
-		const name = presetName.trim();
-		const next = userPresets.filter((p) => p.name !== name);
-		setUserPresets(next);
-		api.settings.set(PRESETS_KEY, next);
-		setPresetName("");
-	};
-	const applyPreset = (name) => {
-		const p = [...BUILTIN_PRESETS, ...userPresets].find((x) => x.name === name);
-		if (p) {
-			set({ ...p.opts });
-			setPresetName(name);
-		}
-	};
-	const savedMatch = userPresets.some((p) => p.name === presetName.trim());
-	const run = async () => {
-		setApplying(true);
-		setSummary(null);
-		try {
-			setSummary(await applyRename(plan, (p) => setProg({
-				done: p.done,
-				total: p.total
-			})));
-		} finally {
-			setApplying(false);
-			setProg(null);
-		}
-	};
-	return /* @__PURE__ */ React.createElement(Stack, { gap: 12 }, /* @__PURE__ */ React.createElement(Section, { title: "Template" }, /* @__PURE__ */ React.createElement(Stack, { gap: 8 }, /* @__PURE__ */ React.createElement("div", { title: "Click a token below to add it. Anything else is kept as typed." }, /* @__PURE__ */ React.createElement(TextInput, {
-		value: opts.template,
-		onChange: (v) => set({ template: v }),
-		style: { fontFamily: tokens.fontMono },
-		placeholder: "{name}_{seq}"
-	})), api.naming.tokens.map((g) => /* @__PURE__ */ React.createElement("div", { key: g.group }, /* @__PURE__ */ React.createElement("div", { style: {
-		color: tokens.textMuted,
-		fontSize: 10,
-		textTransform: "uppercase",
-		letterSpacing: .4,
-		marginBottom: 4
-	} }, g.group), /* @__PURE__ */ React.createElement(Row, {
-		gap: 4,
-		wrap: true
-	}, g.tokens.map((t) => /* @__PURE__ */ React.createElement("button", {
-		key: t.insert,
-		onClick: () => insertToken(t.insert),
-		title: `${t.label} — e.g. ${t.sample}`,
-		style: {
-			font: "inherit",
-			fontSize: 11,
-			fontFamily: tokens.fontMono,
-			padding: "2px 6px",
-			borderRadius: 4,
-			border: `1px solid ${tokens.border}`,
-			background: tokens.surface2,
-			color: tokens.textSecondary,
-			cursor: "pointer"
-		}
-	}, t.insert))))))), /* @__PURE__ */ React.createElement(Section, { title: "Numbering" }, /* @__PURE__ */ React.createElement(Row, {
-		gap: 10,
-		wrap: true
-	}, /* @__PURE__ */ React.createElement(Field, { label: "Start" }, /* @__PURE__ */ React.createElement(NumberInput, {
-		value: opts.seqStart,
-		onChange: (v) => set({ seqStart: Math.trunc(v) }),
-		min: 0,
-		step: 1,
-		width: "64px"
-	})), /* @__PURE__ */ React.createElement(Field, { label: "Step" }, /* @__PURE__ */ React.createElement(NumberInput, {
-		value: opts.seqStep,
-		onChange: (v) => set({ seqStep: Math.trunc(v) || 1 }),
-		min: 1,
-		step: 1,
-		width: "64px"
-	})), /* @__PURE__ */ React.createElement(Field, { label: "Digits" }, /* @__PURE__ */ React.createElement(NumberInput, {
-		value: opts.seqPad,
-		onChange: (v) => set({ seqPad: Math.max(1, Math.trunc(v)) }),
-		min: 1,
-		max: 8,
-		step: 1,
-		width: "64px"
-	})), /* @__PURE__ */ React.createElement(Field, { label: "Case" }, /* @__PURE__ */ React.createElement(SegmentedControl, {
-		value: opts.caseMode,
-		onChange: (v) => set({ caseMode: v }),
-		options: [
-			{
-				value: "asis",
-				label: "Aa"
-			},
-			{
-				value: "lower",
-				label: "aa"
-			},
-			{
-				value: "upper",
-				label: "AA"
-			}
-		]
-	})))), /* @__PURE__ */ React.createElement(Section, { title: "Presets" }, /* @__PURE__ */ React.createElement(Stack, { gap: 6 }, /* @__PURE__ */ React.createElement(Select, {
-		value: "",
-		onChange: applyPreset,
-		placeholder: "Load a preset…",
-		groups: [{
-			title: "Built-in",
-			items: BUILTIN_PRESETS.map((p) => ({
-				value: p.name,
-				label: p.name
-			}))
-		}, ...userPresets.length ? [{
-			title: "Saved",
-			items: userPresets.map((p) => ({
-				value: p.name,
-				label: p.name
-			}))
-		}] : []]
-	}), /* @__PURE__ */ React.createElement(Row, { gap: 6 }, /* @__PURE__ */ React.createElement("div", { style: { flex: 1 } }, /* @__PURE__ */ React.createElement(TextInput, {
-		value: presetName,
-		onChange: setPresetName,
-		placeholder: "Save current as…"
-	})), /* @__PURE__ */ React.createElement(Button, {
-		size: "sm",
-		onClick: savePreset,
-		disabled: !presetName.trim()
-	}, savedMatch ? "Update" : "Save"), savedMatch && /* @__PURE__ */ React.createElement(Button, {
-		size: "sm",
-		variant: "danger",
-		onClick: deletePreset
-	}, "Delete")))), /* @__PURE__ */ React.createElement(Section, { title: `Preview (${active.length} to rename)` }, /* @__PURE__ */ React.createElement(Stack, { gap: 8 }, targets.length === 0 && /* @__PURE__ */ React.createElement(Status, null, "Select one or more photos in the grid."), plan.unknownTokens.length > 0 && /* @__PURE__ */ React.createElement(Notice, { tone: "warn" }, "Unknown token", plan.unknownTokens.length > 1 ? "s" : "", ": ", plan.unknownTokens.map((t) => `{${t}}`).join(", "), " — resolved to nothing."), readingSubsec && /* @__PURE__ */ React.createElement(Status, null, "Reading subsecond timestamps…"), noSubsecData && /* @__PURE__ */ React.createElement(Status, null, "None of the selected files carry subsecond EXIF — ", "{subsec}", " resolves to nothing."), plan.duplicates.length > 0 && !readingSubsec && /* @__PURE__ */ React.createElement(Notice, { tone: "danger" }, "Template produces duplicate names (add ", "{seq}", " or ", "{letter}", "): ", plan.duplicates.slice(0, 3).join(", "), plan.duplicates.length > 3 ? "…" : ""), plan.needsTempPass && active.length > 0 && /* @__PURE__ */ React.createElement(Notice, { tone: "info" }, "Names overlap the current set — a safe two-pass rename will be used."), active.length > 0 && /* @__PURE__ */ React.createElement("div", { style: {
-		fontFamily: tokens.fontMono,
-		fontSize: 11,
-		lineHeight: 1.7
-	} }, active.slice(0, PREVIEW_LIMIT).map((it) => /* @__PURE__ */ React.createElement("div", {
-		key: it.id,
-		style: {
-			display: "flex",
-			gap: 6,
-			alignItems: "center",
-			whiteSpace: "nowrap",
-			overflow: "hidden"
-		}
-	}, /* @__PURE__ */ React.createElement("span", { style: {
-		color: tokens.textMuted,
-		overflow: "hidden",
-		textOverflow: "ellipsis"
-	} }, it.oldName), /* @__PURE__ */ React.createElement("span", { style: { color: tokens.textMuted } }, "→"), /* @__PURE__ */ React.createElement("span", { style: {
-		color: tokens.textPrimary,
-		overflow: "hidden",
-		textOverflow: "ellipsis"
-	} }, it.newName))), active.length > PREVIEW_LIMIT && /* @__PURE__ */ React.createElement("div", { style: { color: tokens.textMuted } }, "…and ", active.length - PREVIEW_LIMIT, " more")), skipped.length > 0 && /* @__PURE__ */ React.createElement(Status, null, skipped.length, " skipped: ", skipped.slice(0, 3).map((s) => `${s.oldName} (${s.skip})`).join("; "), skipped.length > 3 ? "…" : ""))), prog && /* @__PURE__ */ React.createElement(ProgressBar, { value: prog.total ? prog.done / prog.total : 0 }), summary && /* @__PURE__ */ React.createElement(Notice, { tone: summary.failed.length ? "warn" : "ok" }, "Renamed ", summary.renamed, summary.skipped.length ? `, skipped ${summary.skipped.length}` : "", summary.failed.length ? `, failed ${summary.failed.length}: ${summary.failed.slice(0, 2).map((f) => f.reason).join("; ")}` : "."), /* @__PURE__ */ React.createElement(Button, {
-		variant: "primary",
-		full: true,
-		disabled: !canApply,
-		onClick: run
-	}, applying ? "Renaming…" : `Rename ${active.length || ""} file${active.length === 1 ? "" : "s"}`));
-}
-
-//#endregion
 //#region src/metadata/model.ts
 /** `edits` for one photo of a batch: {tokens} in its text fields resolved for
-*  `photo` at position `index`. Keywords and copyright status stay literal. */
+*  `photo` at position `index`, and the result trimmed. EXIF readers trim text
+*  tags, so an edge space would make the file, its read-back check and the
+*  catalogue disagree; a token resolving to nothing at either end leaves one.
+*  Keywords and copyright status stay literal. */
 function expandEdits(edits, photo, index) {
-	const expand = (s) => s === void 0 ? void 0 : expandTokens(s, photo, index);
+	const resolve = (s) => expandTokens(s, photo, index).trim();
+	const expand = (s) => s === void 0 ? void 0 : resolve(s);
 	const out = { ...edits };
 	if (edits.artist !== void 0) out.artist = expand(edits.artist);
 	if (edits.copyright !== void 0) out.copyright = expand(edits.copyright);
 	if (edits.description !== void 0) out.description = expand(edits.description);
 	if (edits.iptc) {
 		const iptc = {};
-		for (const [key, value] of Object.entries(edits.iptc)) iptc[key] = key === "copyrightStatus" ? value : expandTokens(value, photo, index);
+		for (const [key, value] of Object.entries(edits.iptc)) iptc[key] = key === "copyrightStatus" ? value : resolve(value);
 		out.iptc = iptc;
 	}
 	return out;
@@ -1123,6 +1132,30 @@ const pad2 = (n) => n < 10 ? "0" + n : String(n);
 /** Format a Date as EXIF "YYYY:MM:DD HH:MM:SS" in local time. */
 function formatExifDate(d) {
 	return `${d.getFullYear()}:${pad2(d.getMonth() + 1)}:${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
+}
+const DATE_INPUT = /^(\d{4})\D(\d{1,2})\D(\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?$/;
+/** Why a typed capture time can't be written, or null when it can (or is blank). */
+function dateInputError(s) {
+	if (s.trim() === "" || toExifDate(s) !== null) return null;
+	return DATE_INPUT.test(s.trim()) ? "That date or time doesn't exist. Check the month, day, hours, minutes and seconds." : "Use the form YYYY:MM:DD HH:MM:SS.";
+}
+/** A typed capture time in the EXIF, ISO or datetime-local form, as EXIF
+*  "YYYY:MM:DD HH:MM:SS"; null unless every part is a real calendar value.
+*  Checked in UTC, where no wall-clock time is skipped by a daylight-saving
+*  change: `new Date` alone rolls month 13 or 30 February into a later date. */
+function toExifDate(s) {
+	const m = s.trim().match(DATE_INPUT);
+	if (!m) return null;
+	const [y, mo, d, h, mi, se] = [
+		+m[1],
+		+m[2],
+		+m[3],
+		+m[4],
+		+m[5],
+		m[6] ? +m[6] : 0
+	];
+	const dt = new Date(Date.UTC(y, mo - 1, d, h, mi, se));
+	return dt.getUTCFullYear() === y && dt.getUTCMonth() === mo - 1 && dt.getUTCDate() === d && dt.getUTCHours() === h && dt.getUTCMinutes() === mi && dt.getUTCSeconds() === se ? `${y}:${pad2(mo)}:${pad2(d)} ${pad2(h)}:${pad2(mi)}:${pad2(se)}` : null;
 }
 /** Parse EXIF "YYYY:MM:DD HH:MM:SS" to a Date, or null. */
 function parseExifDate(s) {
@@ -1142,20 +1175,49 @@ function resolveDate(op, photo) {
 	if (!base) return null;
 	return formatExifDate(new Date(base.getTime() + op.seconds * 1e3));
 }
+const LATITUDE = {
+	label: "Latitude",
+	min: 0,
+	max: 90
+};
+const LONGITUDE = {
+	label: "Longitude",
+	min: 0,
+	max: 180
+};
+const SHIFT_HOURS = {
+	label: "Hours",
+	min: 0,
+	max: 72
+};
+const SHIFT_MINUTES = {
+	label: "Minutes",
+	min: 0,
+	max: 59
+};
+/** A message for each value outside its range. */
+function rangeErrors(fields) {
+	return fields.filter(([r, v]) => !(v >= r.min && v <= r.max)).map(([r]) => `${r.label} must be between ${r.min} and ${r.max}.`);
+}
+/** Why `edits` can't be written as coordinates, or null when they can. */
+function coordinateError(edits) {
+	if (edits.gpsLat === void 0 && edits.gpsLon === void 0) return null;
+	const signed = (r) => ({
+		...r,
+		min: -r.max
+	});
+	return rangeErrors([[signed(LATITUDE), edits.gpsLat ?? NaN], [signed(LONGITUDE), edits.gpsLon ?? NaN]])[0] ?? null;
+}
 /** Decimal degrees → [deg, min, sec] rationals + hemisphere ref char. */
 function decimalToDms(value, positive, negative) {
 	const ref = value < 0 ? negative : positive;
-	const abs = Math.abs(value);
-	const deg = Math.floor(abs);
-	const minFloat = (abs - deg) * 60;
-	const min = Math.floor(minFloat);
-	const sec = (minFloat - min) * 60;
+	const milli = Math.round(Math.abs(value) * 36e5);
 	return {
 		ref,
 		pairs: [
-			[deg, 1],
-			[min, 1],
-			[Math.round(sec * 1e3), 1e3]
+			[Math.floor(milli / 36e5), 1],
+			[Math.floor(milli % 36e5 / 6e4), 1],
+			[milli % 6e4, 1e3]
 		]
 	};
 }
@@ -1707,9 +1769,8 @@ function exifDateToIso(s) {
 /** Decimal degrees → XMP "DDD,MM.mmmmH" form. */
 function decimalToXmp(value, positive, negative) {
 	const ref = value < 0 ? negative : positive;
-	const abs = Math.abs(value);
-	const deg = Math.floor(abs);
-	return `${deg},${((abs - deg) * 60).toFixed(4)}${ref}`;
+	const tenThousandths = Math.round(Math.abs(value) * 6e5);
+	return `${Math.floor(tenThousandths / 6e5)},${(tenThousandths % 6e5 / 1e4).toFixed(4)}${ref}`;
 }
 /** Element serializations for each managed property that has a value. A key set
 *  to null means "explicitly clear" (remove the property, write nothing). */
@@ -1920,7 +1981,7 @@ function applyEditsToTiff(tiff, edits, dateStr) {
 function verifyTags(tiffBytes, edits, dateStr) {
 	const t = parseTiff(tiffBytes, 0);
 	if (!t) return false;
-	const check = (node, tag, want) => !want || getAscii(node, tag) === want;
+	const check = (node, tag, want) => !want || (getAscii(node, tag) ?? "") === want.trim();
 	if (edits.artist && !check(t.ifd0, IFD0_ARTIST, edits.artist)) return false;
 	if (edits.copyright && !check(t.ifd0, IFD0_COPYRIGHT, edits.copyright)) return false;
 	if (edits.description && !check(t.ifd0, IFD0_DESC, edits.description)) return false;
@@ -2048,6 +2109,74 @@ async function writeSidecar(photo, edits, dateStr) {
 		await dir.removeEntry(legacyName);
 	} catch {}
 }
+/** Whether the folder lists an entry under exactly `name`. The desktop folder
+*  answers getFileHandle for any name, so listing is the only exact test. */
+async function hasEntry(dir, name) {
+	for await (const entry of dir.keys()) if (entry === name) return true;
+	return false;
+}
+/** Give a sidecar new letter case. A case-insensitive disk keeps a file's
+*  case when it is rewritten, so the old entry is removed before the new name
+*  is created, with the packet held in a temporary file meanwhile. */
+async function recaseSidecar(dir, from, to, text) {
+	const bytes = new TextEncoder().encode(text);
+	const why = (e) => e instanceof Error ? e.message : String(e);
+	const temp = `__aet_case_${Date.now().toString(36)}_${to}`;
+	await writeBytes(await dir.getFileHandle(temp, { create: true }), bytes);
+	try {
+		await dir.removeEntry(from);
+	} catch (e) {
+		await dir.removeEntry(temp).catch(() => void 0);
+		throw new Error(`${from} couldn't be renamed to ${to} (${why(e)})`);
+	}
+	try {
+		await writeBytes(await dir.getFileHandle(to, { create: true }), bytes);
+	} catch (e) {
+		throw new Error(`${from} couldn't be renamed to ${to}, so its contents were left in ${temp} (${why(e)})`);
+	}
+	try {
+		await dir.removeEntry(temp);
+	} catch {}
+}
+/** Keep a renamed photo's .xmp sidecar beside it: DSC.ARW → DSC_r.ARW moves
+*  DSC.xmp to DSC_r.xmp, and a legacy DSC.ARW.xmp of ours to DSC_r.ARW.xmp (a
+*  foreign legacy sidecar is never touched). A sidecar still named by another
+*  photo in the folder (`siblings`: DSC.ARW beside DSC.DNG) is copied, not
+*  moved. A case-only rename re-cases the sidecar. One already at the new
+*  name belongs to another file, so both are left as they are and this throws
+*  for the caller to report. */
+async function carrySidecar(dir, oldFilename, newFilename, siblings) {
+	const moves = [{
+		from: sidecarName(oldFilename),
+		to: sidecarName(newFilename),
+		ownOnly: false
+	}];
+	const legacyFrom = legacySidecarName(oldFilename);
+	if (legacyFrom !== moves[0].from) moves.push({
+		from: legacyFrom,
+		to: legacySidecarName(newFilename),
+		ownOnly: true
+	});
+	for (const { from, to, ownOnly } of moves) {
+		if (from === to) continue;
+		const text = await sidecarText(dir, from);
+		if (text === null || ownOnly && !isOwnPacket(text)) continue;
+		const shared = siblings.some((f) => sidecarName(f) === from || legacySidecarName(f) === from);
+		const caseOnly = from.toLowerCase() === to.toLowerCase();
+		if (caseOnly ? await hasEntry(dir, to) : await sidecarText(dir, to) !== null) throw new Error(`${to} already exists, so ${from} kept its name`);
+		if (caseOnly && !shared) {
+			await recaseSidecar(dir, from, to, text);
+			continue;
+		}
+		await writeBytes(await dir.getFileHandle(to, { create: true }), new TextEncoder().encode(text));
+		if (shared) continue;
+		try {
+			await dir.removeEntry(from);
+		} catch (e) {
+			throw new Error(`${from} was copied to ${to} but couldn't be removed (${e instanceof Error ? e.message : String(e)})`);
+		}
+	}
+}
 /** `current` with only the fields this tool edits changed on it. */
 function withEdits(current, edits, dateStr) {
 	const exif = { ...current.exif };
@@ -2092,6 +2221,8 @@ async function updateCatalog(written) {
 *  fields always go to the XMP sidecar, so an IPTC-only edit never rewrites a
 *  JPEG or TIFF. */
 async function applyMetadata(targets, edits, dateOp, onProgress) {
+	const badCoordinates = coordinateError(edits);
+	if (badCoordinates) throw new Error(badCoordinates);
 	const results = [];
 	let pending = [];
 	let done = 0;
@@ -2116,12 +2247,13 @@ async function applyMetadata(targets, edits, dateOp, onProgress) {
 			continue;
 		}
 		if (!fileEdit && !hasIptcEdit(own)) {
+			const reason = dateOp.kind === "shift" ? "no capture time to shift" : "nothing to change";
 			results.push({
 				id: photo.id,
 				name: photo.filename,
 				ok: true,
-				mode: "in-place",
-				reason: "No change"
+				mode: "unchanged",
+				reason
 			});
 			done++;
 			continue;
@@ -2251,6 +2383,396 @@ async function readIptc(photo) {
 }
 
 //#endregion
+//#region src/rename/apply.ts
+async function rename(id, base, label, sidecars) {
+	const photos = api.stores.useCatalogStore.getState().photos;
+	const before = photos.find((p) => p.id === id);
+	const r = await api.catalog.renamePhoto(id, base);
+	if (!r.ok) return {
+		ok: false,
+		reason: r.reason
+	};
+	if (before?.directoryHandle && r.filename !== before.filename) {
+		const siblings = photos.filter((p) => p.id !== id && !p.copyOf && p.folder === before.folder).map((p) => p.filename);
+		try {
+			await carrySidecar(before.directoryHandle, before.filename, r.filename, siblings);
+		} catch (e) {
+			sidecars.push({
+				name: label,
+				reason: e instanceof Error ? e.message : String(e)
+			});
+		}
+	}
+	return {
+		ok: true,
+		filename: r.filename
+	};
+}
+async function applyRename(plan, onProgress) {
+	const active = plan.items.filter((it) => !it.skip && !it.unchanged);
+	const outcome = {
+		renamed: 0,
+		skipped: plan.items.filter((it) => it.skip).map((it) => ({
+			name: it.oldName,
+			reason: it.skip
+		})),
+		failed: [],
+		sidecars: []
+	};
+	const total = active.length;
+	let done = 0;
+	const report = (current) => onProgress?.({
+		done,
+		total,
+		current
+	});
+	const nonce = Date.now().toString(36);
+	if (plan.needsTempPass) {
+		const staged = /* @__PURE__ */ new Map();
+		for (let i = 0; i < active.length; i++) {
+			const it = active[i];
+			const tempBase = `__aet_${nonce}_${i}`;
+			const r = await rename(it.id, tempBase, it.oldName, outcome.sidecars);
+			if (r.ok) staged.set(it.id, r.filename ?? tempBase);
+			else outcome.failed.push({
+				name: it.oldName,
+				reason: r.reason ?? "Rename failed."
+			});
+		}
+		for (const it of active) {
+			const tempName = staged.get(it.id);
+			if (tempName === void 0) continue;
+			report(it.newName);
+			const r = await rename(it.id, it.newBase, it.oldName, outcome.sidecars);
+			if (r.ok) outcome.renamed++;
+			else {
+				const origBase = it.oldName.replace(/\.[^.]+$/, "");
+				const restored = await rename(it.id, origBase, it.oldName, outcome.sidecars);
+				const reason = r.reason ?? "Rename failed.";
+				outcome.failed.push({
+					name: it.oldName,
+					reason: restored.ok ? reason : `${reason} Restoring the name failed too, so it was left as ${tempName}.`
+				});
+			}
+			done++;
+		}
+	} else for (const it of active) {
+		report(it.newName);
+		const r = await rename(it.id, it.newBase, it.oldName, outcome.sidecars);
+		if (r.ok) outcome.renamed++;
+		else outcome.failed.push({
+			name: it.oldName,
+			reason: r.reason ?? "Rename failed."
+		});
+		done++;
+	}
+	report("");
+	return outcome;
+}
+
+//#endregion
+//#region src/settings.ts
+const PREVIEW_LAYOUT_KEY = "rename.previewLayout";
+const DEFAULT_PREVIEW_LAYOUT = "fit";
+const settingsContribution = {
+	title: "Advanced EXIF Tools",
+	keywords: ["rename", "preview"],
+	fields: [{
+		key: PREVIEW_LAYOUT_KEY,
+		label: "Rename preview",
+		type: "select",
+		default: "fit",
+		options: [{
+			value: "fit",
+			label: "Side by side when it fits"
+		}, {
+			value: "stacked",
+			label: "New name on its own line"
+		}]
+	}]
+};
+
+//#endregion
+//#region src/rename/RenameTab.tsx
+const BUILTIN_PRESETS = [
+	{
+		name: "Original name",
+		opts: {
+			...DEFAULT_OPTIONS,
+			template: "{name}"
+		}
+	},
+	{
+		name: "Name + number",
+		opts: {
+			...DEFAULT_OPTIONS,
+			template: "{name}_{seq}"
+		}
+	},
+	{
+		name: "Date + number",
+		opts: {
+			...DEFAULT_OPTIONS,
+			template: "{date}_{seq}"
+		}
+	},
+	{
+		name: "Timestamp + subseconds",
+		opts: {
+			...DEFAULT_OPTIONS,
+			template: "{yyyy}{mon}{day}_{hour}{min}{sec}.{subsec}"
+		}
+	},
+	{
+		name: "Year-month + number",
+		opts: {
+			...DEFAULT_OPTIONS,
+			template: "{yyyy}-{mon}_{seq}"
+		}
+	},
+	{
+		name: "Camera + number",
+		opts: {
+			...DEFAULT_OPTIONS,
+			template: "{model}_{seq}"
+		}
+	}
+];
+const OPTS_KEY = "rename.options";
+const PRESETS_KEY = "rename.presets";
+const PREVIEW_LIMIT = 8;
+function RenameTab() {
+	const { Button, TextInput, NumberInput, SegmentedControl, Select, Section, Field, Row, Stack, LoadingDots, Text, Callout } = ui;
+	const targets = api.catalog.useTargetPhotos();
+	const [opts, setOpts] = React.useState(() => api.settings.get(OPTS_KEY, DEFAULT_OPTIONS));
+	const [layout, setLayout] = React.useState(() => api.settings.get(PREVIEW_LAYOUT_KEY, "fit"));
+	React.useEffect(() => api.settings.onChange((key, value) => {
+		if (key === "rename.previewLayout") setLayout(value === "stacked" ? "stacked" : "fit");
+	}), []);
+	const [userPresets, setUserPresets] = React.useState(() => api.settings.get(PRESETS_KEY, []));
+	const [applying, setApplying] = React.useState(false);
+	const [presetName, setPresetName] = React.useState("");
+	const set = (patch) => {
+		setOpts((prev) => {
+			const next = {
+				...prev,
+				...patch
+			};
+			api.settings.set(OPTS_KEY, next);
+			return next;
+		});
+	};
+	const wantsSubsec = templateUsesSubsec(opts.template);
+	const [subsecTick, setSubsecTick] = React.useState(0);
+	const readingSubsec = wantsSubsec && missingSubsec(targets).length > 0;
+	const showReadingSubsec = ui.useDelayedFlag(readingSubsec);
+	React.useEffect(() => {
+		if (!wantsSubsec) return;
+		const missing = missingSubsec(targets);
+		if (!missing.length) return;
+		let live = true;
+		harvestSubsec(missing).then(() => {
+			if (live) setSubsecTick((t) => t + 1);
+		});
+		return () => {
+			live = false;
+		};
+	}, [wantsSubsec, targets]);
+	const plan = React.useMemo(() => planRename(targets, opts, subsecMap()), [
+		targets,
+		opts,
+		subsecTick
+	]);
+	const active = plan.items.filter((it) => !it.skip && !it.unchanged);
+	const skipped = plan.items.filter((it) => it.skip);
+	const subsecCandidates = targets.filter((p) => !p.copyOf);
+	const lackingSubsec = wantsSubsec && !readingSubsec ? subsecCandidates.filter((p) => !subsecOf(p, subsecMap())).length : 0;
+	const canApply = targets.length > 0 && active.length > 0 && plan.duplicates.length === 0 && !applying && !readingSubsec;
+	const insertToken = (t) => set({ template: opts.template + t });
+	const savePreset = () => {
+		const name = presetName.trim();
+		if (!name) return;
+		const next = [...userPresets.filter((p) => p.name !== name), {
+			name,
+			opts
+		}];
+		setUserPresets(next);
+		api.settings.set(PRESETS_KEY, next);
+	};
+	const deletePreset = () => {
+		const name = presetName.trim();
+		const next = userPresets.filter((p) => p.name !== name);
+		setUserPresets(next);
+		api.settings.set(PRESETS_KEY, next);
+		setPresetName("");
+	};
+	const applyPreset = (name) => {
+		const p = [...BUILTIN_PRESETS, ...userPresets].find((x) => x.name === name);
+		if (p) {
+			set({ ...p.opts });
+			setPresetName(name);
+		}
+	};
+	const savedMatch = userPresets.some((p) => p.name === presetName.trim());
+	const run = async () => {
+		setApplying(true);
+		const notice = ui.notify({
+			message: "Renaming",
+			progress: 0
+		});
+		try {
+			const outcome = await applyRename(plan, (p) => notice.update({ progress: p.total ? p.done / p.total : 0 }));
+			const stranded = outcome.sidecars.length ? ` ${outcome.sidecars.length} .xmp sidecar${outcome.sidecars.length === 1 ? "" : "s"} kept the old name: ${outcome.sidecars.slice(0, 2).map((f) => f.reason).join("; ")}.` : "";
+			notice.update({
+				progress: null,
+				tone: outcome.failed.length || outcome.sidecars.length ? "warning" : "success",
+				message: `Renamed ${outcome.renamed}${outcome.skipped.length ? `, skipped ${outcome.skipped.length}` : ""}${outcome.failed.length ? `, failed ${outcome.failed.length}: ${outcome.failed.slice(0, 2).map((f) => f.reason).join("; ")}` : "."}${stranded}`
+			});
+		} catch (e) {
+			notice.update({
+				progress: null,
+				tone: "error",
+				message: e instanceof Error ? e.message : String(e)
+			});
+		} finally {
+			setApplying(false);
+		}
+	};
+	return /* @__PURE__ */ React.createElement(Stack, { gap: 12 }, /* @__PURE__ */ React.createElement(Section, { title: "Template" }, /* @__PURE__ */ React.createElement(Stack, { gap: 8 }, /* @__PURE__ */ React.createElement(TextInput, {
+		value: opts.template,
+		onChange: (v) => set({ template: v }),
+		title: "Click a token below to add it. Anything else is kept as typed.",
+		placeholder: "{name}_{seq}"
+	}), api.naming.tokens.map((g) => /* @__PURE__ */ React.createElement(Field, {
+		key: g.group,
+		label: g.group
+	}, /* @__PURE__ */ React.createElement(Row, {
+		gap: 4,
+		wrap: true
+	}, g.tokens.map((t) => /* @__PURE__ */ React.createElement(Button, {
+		key: t.insert,
+		size: "sm",
+		variant: "secondary",
+		onClick: () => insertToken(t.insert),
+		title: `${t.label} — e.g. ${t.sample}`
+	}, t.insert))))))), /* @__PURE__ */ React.createElement(Section, { title: "Numbering" }, /* @__PURE__ */ React.createElement(Row, {
+		gap: 10,
+		wrap: true
+	}, /* @__PURE__ */ React.createElement(Field, { label: "Start" }, /* @__PURE__ */ React.createElement(NumberInput, {
+		value: opts.seqStart,
+		onChange: (v) => set({ seqStart: Math.max(0, Math.trunc(v)) }),
+		min: 0,
+		step: 1,
+		width: "64px"
+	})), /* @__PURE__ */ React.createElement(Field, { label: "Step" }, /* @__PURE__ */ React.createElement(NumberInput, {
+		value: opts.seqStep,
+		onChange: (v) => set({ seqStep: seqStepOf(v) }),
+		min: 1,
+		step: 1,
+		width: "64px"
+	})), /* @__PURE__ */ React.createElement(Field, { label: "Digits" }, /* @__PURE__ */ React.createElement(NumberInput, {
+		value: opts.seqPad,
+		onChange: (v) => set({ seqPad: Math.min(8, Math.max(1, Math.trunc(v))) }),
+		min: 1,
+		max: 8,
+		step: 1,
+		width: "64px"
+	})), /* @__PURE__ */ React.createElement(Field, { label: "Case" }, /* @__PURE__ */ React.createElement(SegmentedControl, {
+		value: opts.caseMode,
+		onChange: (v) => set({ caseMode: v }),
+		options: [
+			{
+				value: "asis",
+				label: "Aa",
+				title: "Keep case"
+			},
+			{
+				value: "lower",
+				label: "aa",
+				title: "Lowercase"
+			},
+			{
+				value: "upper",
+				label: "AA",
+				title: "Uppercase"
+			}
+		]
+	})))), /* @__PURE__ */ React.createElement(Section, { title: "Presets" }, /* @__PURE__ */ React.createElement(Stack, { gap: 6 }, /* @__PURE__ */ React.createElement(Select, {
+		value: "",
+		onChange: applyPreset,
+		placeholder: "Load a preset…",
+		groups: [{
+			title: "Built-in",
+			items: BUILTIN_PRESETS.map((p) => ({
+				value: p.name,
+				label: p.name
+			}))
+		}, ...userPresets.length ? [{
+			title: "Saved",
+			items: userPresets.map((p) => ({
+				value: p.name,
+				label: p.name
+			}))
+		}] : []]
+	}), /* @__PURE__ */ React.createElement(Row, { gap: 6 }, /* @__PURE__ */ React.createElement("div", { style: { flex: 1 } }, /* @__PURE__ */ React.createElement(TextInput, {
+		value: presetName,
+		onChange: setPresetName,
+		placeholder: "Save current as…"
+	})), /* @__PURE__ */ React.createElement(Button, {
+		size: "sm",
+		onClick: savePreset,
+		disabled: !presetName.trim()
+	}, savedMatch ? "Update" : "Save"), savedMatch && /* @__PURE__ */ React.createElement(Button, {
+		size: "sm",
+		variant: "danger",
+		onClick: deletePreset
+	}, "Delete")))), /* @__PURE__ */ React.createElement(Section, { title: `Preview (${active.length} to rename)` }, /* @__PURE__ */ React.createElement(Stack, { gap: 8 }, targets.length === 0 && /* @__PURE__ */ React.createElement(Text, { tone: "muted" }, "Select one or more photos in the grid."), plan.unknownTokens.length > 0 && /* @__PURE__ */ React.createElement(Callout, { tone: "warning" }, "Unknown token", plan.unknownTokens.length > 1 ? "s" : "", ": ", plan.unknownTokens.map((t) => `{${t}}`).join(", "), " — resolved to nothing."), showReadingSubsec && /* @__PURE__ */ React.createElement(Text, { tone: "muted" }, /* @__PURE__ */ React.createElement(LoadingDots, { label: "Reading subsecond timestamps" })), lackingSubsec > 0 && /* @__PURE__ */ React.createElement(Text, { tone: "muted" }, lackingSubsec === subsecCandidates.length ? "None of the selected files have a subsecond capture time — {subsec} resolves to nothing." : `${lackingSubsec} of ${subsecCandidates.length} selected files have no subsecond capture time — {subsec} resolves to nothing for ${lackingSubsec === 1 ? "that file" : "those files"}.`), plan.duplicates.length > 0 && !readingSubsec && /* @__PURE__ */ React.createElement(Callout, { tone: "error" }, "Template produces duplicate names (add ", "{seq}", " or ", "{letter}", "): ", plan.duplicates.slice(0, 3).join(", "), plan.duplicates.length > 3 ? "…" : ""), plan.needsTempPass && active.length > 0 && /* @__PURE__ */ React.createElement(Callout, { tone: "info" }, "Names overlap the current set — a safe two-pass rename will be used."), active.length > 0 && /* @__PURE__ */ React.createElement("div", { style: {
+		display: "flex",
+		flexDirection: "column",
+		rowGap: 4
+	} }, active.slice(0, PREVIEW_LIMIT).map((it) => /* @__PURE__ */ React.createElement("div", {
+		key: it.id,
+		style: {
+			display: "flex",
+			flexWrap: "wrap",
+			alignItems: "baseline",
+			columnGap: 6
+		}
+	}, /* @__PURE__ */ React.createElement("div", { style: {
+		display: "flex",
+		flex: "1 0 calc(4em + 6px)",
+		minWidth: 0,
+		maxWidth: "max-content",
+		alignItems: "baseline",
+		columnGap: 6
+	} }, /* @__PURE__ */ React.createElement("div", { style: {
+		display: "flex",
+		flex: "0 1 auto",
+		minWidth: 0,
+		overflow: "hidden"
+	} }, /* @__PURE__ */ React.createElement(Text, {
+		tone: "muted",
+		truncate: true,
+		title: it.oldName
+	}, it.oldName)), /* @__PURE__ */ React.createElement("div", { style: {
+		display: "flex",
+		flex: "none"
+	} }, /* @__PURE__ */ React.createElement(Text, { tone: "muted" }, "→"))), /* @__PURE__ */ React.createElement("div", { style: {
+		display: "grid",
+		gridTemplateColumns: "minmax(0, 1fr)",
+		flex: "0 1 auto",
+		...layout === "stacked" ? { flexBasis: "100%" } : {},
+		minWidth: 0,
+		overflowWrap: "break-word"
+	} }, /* @__PURE__ */ React.createElement(Text, null, it.newName)))), active.length > PREVIEW_LIMIT && /* @__PURE__ */ React.createElement(Text, { tone: "muted" }, "…and ", active.length - PREVIEW_LIMIT, " more")), skipped.length > 0 && /* @__PURE__ */ React.createElement(Text, { tone: "muted" }, skipped.length, " skipped: ", skipped.slice(0, 3).map((s) => `${s.oldName} (${s.skip})`).join("; "), skipped.length > 3 ? "…" : ""))), /* @__PURE__ */ React.createElement(Button, {
+		variant: "primary",
+		full: true,
+		disabled: !canApply,
+		onClick: run
+	}, applying ? "Renaming…" : active.length === 0 ? "Rename files" : `Rename ${active.length} file${active.length === 1 ? "" : "s"}`));
+}
+
+//#endregion
 //#region src/metadata/form.ts
 const BASE_KEYS = [
 	"artist",
@@ -2282,12 +2804,13 @@ function formToEdits(values, touched) {
 	if (Object.keys(iptc).length) edits.iptc = iptc;
 	return edits;
 }
-/** A template of every field that has a value. */
-function templateFromForm(name, values) {
+/** A template of the edited fields that have a value. A single photo's
+*  prefilled values are its own, so they never ride along into a batch. */
+function templateFromForm(name, values, touched) {
 	const kept = {};
 	for (const k of FORM_KEYS) {
 		const v = values[k];
-		if (v && v.trim()) kept[k] = v;
+		if (touched[k] && v && v.trim()) kept[k] = v;
 	}
 	return {
 		name: name.trim(),
@@ -2323,17 +2846,16 @@ function removeTemplate(list, name) {
 //#endregion
 //#region src/metadata/MetadataTab.tsx
 const TEMPLATES_KEY = "metadata.templates";
-/** Accept EXIF, ISO, or datetime-local forms → EXIF "YYYY:MM:DD HH:MM:SS". */
-function toExifDate(s) {
-	const m = s.match(/(\d{4})\D(\d{1,2})\D(\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?/);
-	if (!m) return null;
-	const d = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5], m[6] ? +m[6] : 0);
-	return Number.isNaN(d.getTime()) ? null : formatExifDate(d);
+/** Whether a measured segmented control sits on one row: nothing overflows it
+*  and it is no taller than a one-option control. */
+function segmentsFit(control, oneRow) {
+	return control.scrollWidth <= control.clientWidth + 1 && control.clientHeight <= oneRow.clientHeight + 1;
 }
+const ignoreChange = () => void 0;
 const READ_LIMIT = 1 << 20;
 const TOKENS_TIP = "Text fields take the rename tokens, filled in for each photo: {date}, {yyyy}, {mon}, {day}, {name}, {seq}, {folder}, {make}, {model}, {lens}…";
 function MetadataTab() {
-	const { Button, TextInput, TextArea, NumberInput, SegmentedControl, Select, Section, Field, Row, Stack, ProgressBar, Toggle, tokens } = ui;
+	const { Button, TextInput, TextArea, NumberInput, SegmentedControl, Select, Section, Field, Row, Stack, LoadingDots, Toggle, Text, Callout } = ui;
 	const targets = api.catalog.useTargetPhotos();
 	const single = targets.length === 1;
 	const firstId = targets[0]?.id;
@@ -2345,16 +2867,23 @@ function MetadataTab() {
 	const [iptcErr, setIptcErr] = React.useState(null);
 	const [dateMode, setDateMode] = React.useState("none");
 	const [dateSet, setDateSet] = React.useState("");
+	const [shiftDir, setShiftDir] = React.useState("later");
 	const [shiftH, setShiftH] = React.useState(0);
 	const [shiftM, setShiftM] = React.useState(0);
 	const [gpsOn, setGpsOn] = React.useState(false);
 	const [lat, setLat] = React.useState(0);
+	const [latHemi, setLatHemi] = React.useState("N");
 	const [lon, setLon] = React.useState(0);
+	const [lonHemi, setLonHemi] = React.useState("E");
+	const setCoordinates = (la, lo) => {
+		setLat(Math.abs(la));
+		setLatHemi(la < 0 ? "S" : "N");
+		setLon(Math.abs(lo));
+		setLonHemi(lo < 0 ? "W" : "E");
+	};
 	const [templates, setTemplates] = React.useState(() => api.settings.get(TEMPLATES_KEY, []));
 	const [templateName, setTemplateName] = React.useState("");
 	const [applying, setApplying] = React.useState(false);
-	const [prog, setProg] = React.useState(null);
-	const [results, setResults] = React.useState(null);
 	const setField = (k, v) => {
 		setValues((prev) => ({
 			...prev,
@@ -2368,9 +2897,11 @@ function MetadataTab() {
 	React.useEffect(() => {
 		let cancelled = false;
 		setTouched({});
-		setResults(null);
 		setIptcErr(null);
 		setDateMode("none");
+		setShiftDir("later");
+		setShiftH(0);
+		setShiftM(0);
 		setGpsOn(false);
 		const p = targets[0];
 		if (single && p) {
@@ -2383,8 +2914,7 @@ function MetadataTab() {
 				keywords: (m.keywords ?? []).join(", ")
 			});
 			setDateSet(p.exif.dateTimeOriginal ?? "");
-			setLat(m.gpsLat ?? 0);
-			setLon(m.gpsLon ?? 0);
+			setCoordinates(m.gpsLat ?? 0, m.gpsLon ?? 0);
 			readIptc(p).then((iptc) => {
 				if (cancelled) return;
 				setValues((prev) => {
@@ -2398,8 +2928,7 @@ function MetadataTab() {
 		} else {
 			setValues(emptyForm());
 			setDateSet("");
-			setLat(0);
-			setLon(0);
+			setCoordinates(0, 0);
 		}
 		return () => {
 			cancelled = true;
@@ -2407,6 +2936,7 @@ function MetadataTab() {
 	}, [firstId, targets.length]);
 	const [dump, setDump] = React.useState(null);
 	const [dumpErr, setDumpErr] = React.useState(null);
+	const [dumpRev, setDumpRev] = React.useState(0);
 	React.useEffect(() => {
 		let cancelled = false;
 		setDump(null);
@@ -2425,14 +2955,16 @@ function MetadataTab() {
 		return () => {
 			cancelled = true;
 		};
-	}, [firstId]);
+	}, [firstId, dumpRev]);
+	const reading = targets.length > 0 && !dumpErr && dump === null;
+	const showReading = ui.useDelayedFlag(reading);
 	const storeTemplates = (next) => {
 		setTemplates(next);
 		api.settings.set(TEMPLATES_KEY, next);
 	};
 	const savedTemplate = templates.find((t) => t.name.toLowerCase() === templateName.trim().toLowerCase());
 	const saveTemplate = () => {
-		const tpl = templateFromForm(templateName, values);
+		const tpl = templateFromForm(templateName, values, touched);
 		if (tpl.name) storeTemplates(upsertTemplate(templates, tpl));
 	};
 	const deleteTemplate = () => {
@@ -2450,8 +2982,8 @@ function MetadataTab() {
 	const buildEdits = () => {
 		const edits = formToEdits(values, touched);
 		if (gpsOn) {
-			edits.gpsLat = lat;
-			edits.gpsLon = lon;
+			edits.gpsLat = latHemi === "S" ? -Math.abs(lat) : Math.abs(lat);
+			edits.gpsLon = lonHemi === "W" ? -Math.abs(lon) : Math.abs(lon);
 		}
 		return edits;
 	};
@@ -2463,34 +2995,55 @@ function MetadataTab() {
 				value: v
 			} : { kind: "none" };
 		}
-		if (dateMode === "shift") return {
-			kind: "shift",
-			seconds: (shiftH * 60 + shiftM) * 60
-		};
+		if (dateMode === "shift") {
+			const seconds = (Math.abs(shiftH) * 60 + Math.abs(shiftM)) * 60;
+			if (!seconds) return { kind: "none" };
+			return {
+				kind: "shift",
+				seconds: shiftDir === "earlier" ? -seconds : seconds
+			};
+		}
 		return { kind: "none" };
 	};
 	const edits = buildEdits();
 	const dateOp = buildDateOp();
 	const nothing = Object.keys(edits).length === 0 && dateOp.kind === "none";
-	const dateInvalid = dateMode === "set" && dateSet.trim() !== "" && toExifDate(dateSet) === null;
-	const canApply = targets.length > 0 && !nothing && !dateInvalid && !applying;
+	const dateError = dateMode === "set" ? dateInputError(dateSet) : null;
+	const shiftErrors = dateMode === "shift" ? rangeErrors([[SHIFT_HOURS, shiftH], [SHIFT_MINUTES, shiftM]]) : [];
+	const gpsErrors = gpsOn ? rangeErrors([[LATITUDE, lat], [LONGITUDE, lon]]) : [];
+	const canApply = targets.length > 0 && !nothing && !dateError && !shiftErrors.length && !gpsErrors.length && !applying;
 	const run = async () => {
 		setApplying(true);
-		setResults(null);
+		const notice = ui.notify({
+			message: "Writing metadata",
+			progress: 0
+		});
 		try {
-			setResults(await applyMetadata(targets, buildEdits(), buildDateOp(), (p) => setProg({
-				done: p.done,
-				total: p.total
-			})));
+			const results = await applyMetadata(targets, buildEdits(), buildDateOp(), (p) => notice.update({ progress: p.total ? p.done / p.total : 0 }));
+			const inPlace = results.filter((r) => r.ok && r.mode === "in-place").length;
+			const sidecar = results.filter((r) => r.ok && r.mode === "sidecar").length;
+			const unchanged = results.filter((r) => r.ok && r.mode === "unchanged");
+			const failed = results.filter((r) => !r.ok);
+			const fellBack = results.some((r) => r.mode === "sidecar" && r.reason?.startsWith("In-place"));
+			const written = [inPlace ? `${inPlace} in place` : "", sidecar ? `${sidecar} to sidecar` : ""].filter(Boolean);
+			notice.update({
+				progress: null,
+				tone: failed.length || !written.length ? "warning" : "success",
+				message: (written.length ? `Wrote ${written.join(", ")}` : "Wrote nothing") + (failed.length ? `, ${failed.length} failed: ${failed.slice(0, 2).map((f) => f.reason).join("; ")}` : ".") + (unchanged.length ? ` ${unchanged.length} unchanged: ${[...new Set(unchanged.map((u) => u.reason))].join("; ")}.` : "") + (fellBack ? " Some files couldn't be edited in place and got an .xmp sidecar." : "")
+			});
+		} catch (e) {
+			notice.update({
+				progress: null,
+				tone: "error",
+				message: e instanceof Error ? e.message : String(e)
+			});
 		} finally {
 			setApplying(false);
-			setProg(null);
+			setDumpRev((r) => r + 1);
 		}
 	};
-	const inPlace = results?.filter((r) => r.ok && r.mode === "in-place").length ?? 0;
-	const sidecar = results?.filter((r) => r.ok && r.mode === "sidecar").length ?? 0;
-	const failed = results?.filter((r) => !r.ok) ?? [];
 	const keep = single ? "" : "(leave unchanged)";
+	const iptcTip = `Kept in the .xmp sidecar for every format; the original file is never changed for these. ${TOKENS_TIP}`;
 	const iptcInput = (f) => {
 		if (f.form === "marked") {
 			const options = keep && !touched[f.key] ? COPYRIGHT_STATUS_OPTIONS.map((o) => o.value ? o : {
@@ -2500,50 +3053,114 @@ function MetadataTab() {
 			return /* @__PURE__ */ React.createElement(Select, {
 				value: values[f.key],
 				onChange: (v) => setField(f.key, v),
-				options
+				options,
+				title: iptcTip
 			});
 		}
 		return f.multiline ? /* @__PURE__ */ React.createElement(TextArea, {
 			value: values[f.key],
 			onChange: (v) => setField(f.key, v),
 			rows: 2,
-			placeholder: keep
+			placeholder: keep,
+			title: iptcTip
 		}) : /* @__PURE__ */ React.createElement(TextInput, {
 			value: values[f.key],
 			onChange: (v) => setField(f.key, v),
-			placeholder: keep
+			placeholder: keep,
+			title: iptcTip
 		});
 	};
 	const groupTouched = (g) => IPTC_FIELDS.some((f) => f.group === g && touched[f.key]);
-	return /* @__PURE__ */ React.createElement(Stack, { gap: 12 }, /* @__PURE__ */ React.createElement(Section, { title: targets.length > 1 ? `Edit metadata (${targets.length} photos)` : "Edit metadata" }, /* @__PURE__ */ React.createElement(Stack, { gap: 8 }, targets.length === 0 && /* @__PURE__ */ React.createElement(Status, null, "Select one or more photos in the grid."), /* @__PURE__ */ React.createElement("div", { title: TOKENS_TIP }, /* @__PURE__ */ React.createElement(Stack, { gap: 8 }, /* @__PURE__ */ React.createElement(Field, { label: "Creator" }, /* @__PURE__ */ React.createElement(TextInput, {
+	const groupMeasure = React.useRef(null);
+	const groupOneRow = React.useRef(null);
+	const [groupFits, setGroupFits] = React.useState(true);
+	React.useLayoutEffect(() => {
+		const measure = () => {
+			const control = groupMeasure.current?.firstElementChild;
+			const oneRow = groupOneRow.current?.firstElementChild;
+			if (control && oneRow) setGroupFits(segmentsFit(control, oneRow));
+		};
+		measure();
+		const box = groupMeasure.current?.parentElement;
+		const control = groupMeasure.current?.firstElementChild;
+		if (!box || !control) return;
+		const observer = new ResizeObserver(measure);
+		observer.observe(box);
+		observer.observe(control);
+		return () => observer.disconnect();
+	}, []);
+	const groupOptions = IPTC_GROUPS.map((g) => ({
+		value: g.value,
+		title: groupTouched(g.value) ? `${g.label} has edited fields` : void 0,
+		label: groupTouched(g.value) ? /* @__PURE__ */ React.createElement("span", { style: { position: "relative" } }, g.label, /* @__PURE__ */ React.createElement("span", {
+			"aria-hidden": true,
+			style: {
+				position: "absolute",
+				left: "100%",
+				whiteSpace: "nowrap"
+			}
+		}, " •")) : g.label
+	}));
+	return /* @__PURE__ */ React.createElement(Stack, { gap: 12 }, /* @__PURE__ */ React.createElement(Section, { title: targets.length > 1 ? `Edit metadata (${targets.length} photos)` : "Edit metadata" }, /* @__PURE__ */ React.createElement(Stack, { gap: 8 }, targets.length === 0 && /* @__PURE__ */ React.createElement(Text, { tone: "muted" }, "Select one or more photos in the grid."), /* @__PURE__ */ React.createElement(Field, { label: "Creator" }, /* @__PURE__ */ React.createElement(TextInput, {
 		value: values.artist,
 		onChange: (v) => setField("artist", v),
-		placeholder: keep
+		placeholder: keep,
+		title: TOKENS_TIP
 	})), /* @__PURE__ */ React.createElement(Field, { label: "Copyright" }, /* @__PURE__ */ React.createElement(TextInput, {
 		value: values.copyright,
 		onChange: (v) => setField("copyright", v),
-		placeholder: keep
+		placeholder: keep,
+		title: TOKENS_TIP
 	})), /* @__PURE__ */ React.createElement(Field, { label: "Caption / description" }, /* @__PURE__ */ React.createElement(TextArea, {
 		value: values.description,
 		onChange: (v) => setField("description", v),
 		rows: 2,
-		placeholder: keep
-	})))), /* @__PURE__ */ React.createElement("div", { title: "Comma-separated. Kept in the catalogue and .xmp sidecars, not written into JPEG or TIFF files." }, /* @__PURE__ */ React.createElement(Field, { label: "Keywords" }, /* @__PURE__ */ React.createElement(TextArea, {
+		placeholder: keep,
+		title: TOKENS_TIP
+	})), /* @__PURE__ */ React.createElement(Field, { label: "Keywords" }, /* @__PURE__ */ React.createElement(TextArea, {
 		value: values.keywords,
 		onChange: (v) => setField("keywords", v),
 		rows: 2,
-		placeholder: single ? "sunset, coast" : keep
-	}))), /* @__PURE__ */ React.createElement("div", { title: `Kept in the .xmp sidecar for every format; the original file is never changed for these. ${TOKENS_TIP}` }, /* @__PURE__ */ React.createElement(Field, { label: "IPTC" }, /* @__PURE__ */ React.createElement(Stack, { gap: 8 }, /* @__PURE__ */ React.createElement(SegmentedControl, {
+		placeholder: single ? "sunset, coast" : keep,
+		title: "Comma-separated. Kept in the catalogue and .xmp sidecars, not written into JPEG or TIFF files."
+	})), /* @__PURE__ */ React.createElement(Field, { label: "IPTC" }, /* @__PURE__ */ React.createElement(Stack, { gap: 8 }, /* @__PURE__ */ React.createElement("div", { style: { position: "relative" } }, groupFits ? /* @__PURE__ */ React.createElement(SegmentedControl, {
+		value: group,
+		onChange: (v) => setGroup(v),
+		options: groupOptions
+	}) : /* @__PURE__ */ React.createElement(Select, {
 		value: group,
 		onChange: (v) => setGroup(v),
 		options: IPTC_GROUPS.map((g) => ({
 			value: g.value,
 			label: groupTouched(g.value) ? `${g.label} •` : g.label
 		}))
-	}), IPTC_FIELDS.filter((f) => f.group === group).map((f) => /* @__PURE__ */ React.createElement(Field, {
+	}), /* @__PURE__ */ React.createElement("div", {
+		"aria-hidden": true,
+		style: {
+			position: "absolute",
+			inset: 0,
+			overflow: "hidden",
+			visibility: "hidden",
+			pointerEvents: "none"
+		}
+	}, /* @__PURE__ */ React.createElement("div", { ref: groupMeasure }, /* @__PURE__ */ React.createElement(SegmentedControl, {
+		value: group,
+		onChange: ignoreChange,
+		options: IPTC_GROUPS.map((g) => ({
+			value: g.value,
+			label: g.label
+		}))
+	})), /* @__PURE__ */ React.createElement("div", { ref: groupOneRow }, /* @__PURE__ */ React.createElement(SegmentedControl, {
+		value: group,
+		onChange: ignoreChange,
+		options: [{
+			value: group,
+			label: IPTC_GROUPS[0].label
+		}]
+	})))), IPTC_FIELDS.filter((f) => f.group === group).map((f) => /* @__PURE__ */ React.createElement(Field, {
 		key: f.key,
 		label: f.label
-	}, iptcInput(f))), iptcErr && /* @__PURE__ */ React.createElement(Notice, { tone: "warn" }, iptcErr)))), /* @__PURE__ */ React.createElement(Field, { label: "Capture time" }, /* @__PURE__ */ React.createElement(Stack, { gap: 6 }, /* @__PURE__ */ React.createElement(SegmentedControl, {
+	}, iptcInput(f))), iptcErr && /* @__PURE__ */ React.createElement(Callout, { tone: "warning" }, iptcErr))), /* @__PURE__ */ React.createElement(Field, { label: "Capture time" }, /* @__PURE__ */ React.createElement(Stack, { gap: 6 }, /* @__PURE__ */ React.createElement(SegmentedControl, {
 		value: dateMode,
 		onChange: (v) => setDateMode(v),
 		options: [
@@ -2563,50 +3180,96 @@ function MetadataTab() {
 	}), dateMode === "set" && /* @__PURE__ */ React.createElement(TextInput, {
 		value: dateSet,
 		onChange: setDateSet,
-		style: { fontFamily: tokens.fontMono },
 		placeholder: "YYYY:MM:DD HH:MM:SS"
-	}), dateMode === "set" && dateInvalid && /* @__PURE__ */ React.createElement(Notice, { tone: "danger" }, "Use the form YYYY:MM:DD HH:MM:SS."), dateMode === "shift" && /* @__PURE__ */ React.createElement(Row, { gap: 10 }, /* @__PURE__ */ React.createElement(Field, { label: "Hours" }, /* @__PURE__ */ React.createElement(NumberInput, {
+	}), dateError && /* @__PURE__ */ React.createElement(Callout, { tone: "error" }, dateError), dateMode === "shift" && /* @__PURE__ */ React.createElement(SegmentedControl, {
+		value: shiftDir,
+		onChange: (v) => setShiftDir(v),
+		options: [{
+			value: "earlier",
+			label: "Earlier",
+			title: "Move each photo's time back, for a camera clock that runs fast"
+		}, {
+			value: "later",
+			label: "Later",
+			title: "Move each photo's time forward, for a camera clock that runs slow"
+		}]
+	}), dateMode === "shift" && /* @__PURE__ */ React.createElement(Row, {
+		gap: 10,
+		wrap: true
+	}, /* @__PURE__ */ React.createElement(Field, { label: SHIFT_HOURS.label }, /* @__PURE__ */ React.createElement(NumberInput, {
 		value: shiftH,
 		onChange: setShiftH,
-		min: -72,
-		max: 72,
+		min: SHIFT_HOURS.min,
+		max: SHIFT_HOURS.max,
 		step: 1,
 		width: "64px"
-	})), /* @__PURE__ */ React.createElement(Field, { label: "Minutes" }, /* @__PURE__ */ React.createElement(NumberInput, {
+	})), /* @__PURE__ */ React.createElement(Field, { label: SHIFT_MINUTES.label }, /* @__PURE__ */ React.createElement(NumberInput, {
 		value: shiftM,
 		onChange: setShiftM,
-		min: -59,
-		max: 59,
+		min: SHIFT_MINUTES.min,
+		max: SHIFT_MINUTES.max,
 		step: 1,
 		width: "64px"
-	}))))), /* @__PURE__ */ React.createElement(Field, { label: "GPS" }, /* @__PURE__ */ React.createElement(Stack, { gap: 6 }, /* @__PURE__ */ React.createElement(Toggle, {
+	}))), shiftErrors.map((e) => /* @__PURE__ */ React.createElement(Callout, {
+		key: e,
+		tone: "error"
+	}, e)))), /* @__PURE__ */ React.createElement(Field, { label: "GPS" }, /* @__PURE__ */ React.createElement(Stack, { gap: 6 }, /* @__PURE__ */ React.createElement(Toggle, {
 		checked: gpsOn,
 		onChange: setGpsOn,
 		label: "Set coordinates"
-	}), gpsOn && /* @__PURE__ */ React.createElement(Row, { gap: 10 }, /* @__PURE__ */ React.createElement(Field, { label: "Latitude" }, /* @__PURE__ */ React.createElement(NumberInput, {
+	}), gpsOn && /* @__PURE__ */ React.createElement(Row, {
+		gap: 10,
+		wrap: true
+	}, /* @__PURE__ */ React.createElement(Field, { label: LATITUDE.label }, /* @__PURE__ */ React.createElement(Row, { gap: 6 }, /* @__PURE__ */ React.createElement(NumberInput, {
 		value: lat,
 		onChange: setLat,
-		min: -90,
-		max: 90,
+		min: LATITUDE.min,
+		max: LATITUDE.max,
 		step: 1e-4,
 		width: "100px"
-	})), /* @__PURE__ */ React.createElement(Field, { label: "Longitude" }, /* @__PURE__ */ React.createElement(NumberInput, {
+	}), /* @__PURE__ */ React.createElement(SegmentedControl, {
+		size: "sm",
+		value: latHemi,
+		onChange: (v) => setLatHemi(v),
+		options: [{
+			value: "N",
+			label: "N",
+			title: "North"
+		}, {
+			value: "S",
+			label: "S",
+			title: "South"
+		}]
+	}))), /* @__PURE__ */ React.createElement(Field, { label: LONGITUDE.label }, /* @__PURE__ */ React.createElement(Row, { gap: 6 }, /* @__PURE__ */ React.createElement(NumberInput, {
 		value: lon,
 		onChange: setLon,
-		min: -180,
-		max: 180,
+		min: LONGITUDE.min,
+		max: LONGITUDE.max,
 		step: 1e-4,
 		width: "100px"
-	}))))), prog && /* @__PURE__ */ React.createElement(ProgressBar, { value: prog.total ? prog.done / prog.total : 0 }), results && /* @__PURE__ */ React.createElement(Notice, { tone: failed.length ? "warn" : "ok" }, "Wrote ", inPlace, " in place", sidecar ? `, ${sidecar} to sidecar` : "", failed.length ? `, ${failed.length} failed: ${failed.slice(0, 2).map((f) => f.reason).join("; ")}` : ".", results.some((r) => r.mode === "sidecar" && r.reason?.startsWith("In-place")) && /* @__PURE__ */ React.createElement("div", { style: {
-		marginTop: 4,
-		color: tokens.textMuted
-	} }, "Some files couldn't be edited in place and got an .xmp sidecar.")), /* @__PURE__ */ React.createElement(Button, {
+	}), /* @__PURE__ */ React.createElement(SegmentedControl, {
+		size: "sm",
+		value: lonHemi,
+		onChange: (v) => setLonHemi(v),
+		options: [{
+			value: "E",
+			label: "E",
+			title: "East"
+		}, {
+			value: "W",
+			label: "W",
+			title: "West"
+		}]
+	})))), gpsErrors.map((e) => /* @__PURE__ */ React.createElement(Callout, {
+		key: e,
+		tone: "error"
+	}, e)))), /* @__PURE__ */ React.createElement(Button, {
 		variant: "primary",
 		full: true,
 		disabled: !canApply,
 		onClick: run,
 		title: targets.length > 1 ? "Only the fields you change are written. Empty a field to clear it." : void 0
-	}, applying ? "Writing…" : `Apply to ${targets.length || ""} photo${targets.length === 1 ? "" : "s"}`))), /* @__PURE__ */ React.createElement(Section, { title: "Templates" }, /* @__PURE__ */ React.createElement(Stack, { gap: 6 }, /* @__PURE__ */ React.createElement("div", { title: "A template fills in its fields; Apply writes them. Tokens such as {date} stay tokens until then." }, /* @__PURE__ */ React.createElement(Select, {
+	}, applying ? "Writing…" : `Apply to ${targets.length || ""} photo${targets.length === 1 ? "" : "s"}`))), /* @__PURE__ */ React.createElement(Section, { title: "Templates" }, /* @__PURE__ */ React.createElement(Stack, { gap: 6 }, /* @__PURE__ */ React.createElement(Select, {
 		value: "",
 		onChange: loadTemplate,
 		placeholder: templates.length ? "Fill in from a template…" : "No templates yet",
@@ -2614,11 +3277,13 @@ function MetadataTab() {
 		options: templates.map((t) => ({
 			value: t.name,
 			label: t.name
-		}))
-	})), /* @__PURE__ */ React.createElement(Row, { gap: 6 }, /* @__PURE__ */ React.createElement("div", { style: { flex: 1 } }, /* @__PURE__ */ React.createElement(TextInput, {
+		})),
+		title: "A template fills in its fields; Apply writes them. Tokens such as {date} stay tokens until then."
+	}), /* @__PURE__ */ React.createElement(Row, { gap: 6 }, /* @__PURE__ */ React.createElement("div", { style: { flex: 1 } }, /* @__PURE__ */ React.createElement(TextInput, {
 		value: templateName,
 		onChange: setTemplateName,
-		placeholder: "Save filled-in fields as…"
+		placeholder: "Template name",
+		title: "Save keeps the fields you filled in or changed under this name."
 	})), /* @__PURE__ */ React.createElement(Button, {
 		size: "sm",
 		onClick: saveTemplate,
@@ -2627,10 +3292,19 @@ function MetadataTab() {
 		size: "sm",
 		variant: "danger",
 		onClick: deleteTemplate
-	}, "Delete")))), /* @__PURE__ */ React.createElement(Section, { title: single ? "Inspector" : "Inspector (first selected)" }, targets.length === 0 && /* @__PURE__ */ React.createElement(Status, null, "Nothing selected."), targets.length > 0 && dumpErr && /* @__PURE__ */ React.createElement(Notice, { tone: "warn" }, dumpErr), targets.length > 0 && !dumpErr && dump === null && /* @__PURE__ */ React.createElement(Status, null, "Reading…"), dump !== null && dump.length === 0 && /* @__PURE__ */ React.createElement(Status, null, "No EXIF metadata found in this file."), dump !== null && dump.length > 0 && /* @__PURE__ */ React.createElement(TagDump, { rows: dump })));
+	}, "Delete")))), /* @__PURE__ */ React.createElement(Section, { title: single ? "Inspector" : "Inspector (first selected)" }, targets.length === 0 && /* @__PURE__ */ React.createElement(Text, { tone: "muted" }, "Nothing selected."), targets.length > 0 && dumpErr && /* @__PURE__ */ React.createElement(Callout, { tone: "warning" }, dumpErr), showReading && /* @__PURE__ */ React.createElement(Text, { tone: "muted" }, /* @__PURE__ */ React.createElement(LoadingDots, { label: "Reading" })), dump !== null && dump.length === 0 && /* @__PURE__ */ React.createElement(Text, { tone: "muted" }, "No EXIF metadata found in this file."), dump !== null && dump.length > 0 && /* @__PURE__ */ React.createElement(TagDump, { rows: dump })));
+}
+/** A tag name's words, split where its capitals start one, so a long name can
+*  wrap between words: an acronym and trailing digits stay with their word. */
+function nameWords(name) {
+	return name.split(/(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/);
+}
+function tagTip(e) {
+	const id = `0x${e.tag.toString(16).padStart(4, "0")}`;
+	return e.name.endsWith(id) ? e.name : `${e.name} (${id})`;
 }
 function TagDump({ rows }) {
-	const { tokens } = ui;
+	const { tokens, Text } = ui;
 	const groups = React.useMemo(() => {
 		const byIfd = /* @__PURE__ */ new Map();
 		for (const r of rows) {
@@ -2648,31 +3322,41 @@ function TagDump({ rows }) {
 	} }, groups.map(([ifd, entries]) => /* @__PURE__ */ React.createElement("div", { key: ifd }, /* @__PURE__ */ React.createElement("div", { style: {
 		position: "sticky",
 		top: 0,
-		background: tokens.surface2,
-		color: tokens.textSecondary,
-		fontSize: 10,
-		textTransform: "uppercase",
-		letterSpacing: .5,
+		display: "flex",
+		background: `rgb(from ${tokens.surface2} r g b / 1)`,
 		padding: "3px 8px",
 		borderBottom: `1px solid ${tokens.borderSubtle}`
-	} }, ifd), entries.map((e) => /* @__PURE__ */ React.createElement("div", {
+	} }, /* @__PURE__ */ React.createElement(Text, {
+		size: "xs",
+		tone: "secondary"
+	}, /* @__PURE__ */ React.createElement("span", { style: {
+		textTransform: tokens.headingCase,
+		letterSpacing: tokens.headingTracking
+	} }, ifd))), entries.map((e) => /* @__PURE__ */ React.createElement("div", {
 		key: `${ifd}-${e.tag}`,
 		style: {
 			display: "flex",
-			gap: 8,
+			flexWrap: "wrap",
+			alignItems: "baseline",
+			columnGap: 8,
 			padding: "2px 8px",
-			fontSize: 11,
-			borderBottom: `1px solid ${tokens.surface1}`
+			borderBottom: `1px solid ${tokens.borderSubtle}`,
+			overflowWrap: "anywhere"
 		}
-	}, /* @__PURE__ */ React.createElement("span", { style: {
-		color: tokens.textMuted,
-		minWidth: 130,
-		flexShrink: 0
-	} }, e.name), /* @__PURE__ */ React.createElement("span", { style: {
-		color: tokens.textPrimary,
-		fontFamily: tokens.fontMono,
-		wordBreak: "break-word"
-	} }, e.value))))));
+	}, /* @__PURE__ */ React.createElement(Text, {
+		tone: "muted",
+		title: tagTip(e)
+	}, nameWords(e.name).flatMap((w, i) => i ? [/* @__PURE__ */ React.createElement("wbr", { key: i }), w] : [w])), /* @__PURE__ */ React.createElement("div", { style: {
+		display: "flex",
+		justifyContent: "flex-end",
+		minWidth: 0,
+		marginLeft: "auto",
+		textAlign: "right",
+		overflowWrap: "anywhere"
+	} }, /* @__PURE__ */ React.createElement(Text, {
+		tone: "secondary",
+		title: e.detail
+	}, e.value)))))));
 }
 
 //#endregion
@@ -2700,7 +3384,7 @@ function ToolsPanel() {
 			listeners.delete(apply);
 		};
 	}, []);
-	return /* @__PURE__ */ React.createElement("div", { style: { padding: 10 } }, /* @__PURE__ */ React.createElement(Stack, { gap: 10 }, /* @__PURE__ */ React.createElement(SegmentedControl, {
+	return /* @__PURE__ */ React.createElement("div", { style: { padding: 12 } }, /* @__PURE__ */ React.createElement(Stack, { gap: 10 }, /* @__PURE__ */ React.createElement(SegmentedControl, {
 		value: tab,
 		onChange: (v) => setTab(v),
 		options: [{
@@ -2779,7 +3463,7 @@ function activate(api) {
 	});
 	const open = (tab) => {
 		requestTab(tab);
-		api.dock.togglePanel(PANEL_ID);
+		if (!api.dock.isPanelOpen(PANEL_ID)) api.dock.togglePanel(PANEL_ID);
 	};
 	api.registerGridMenuItem({
 		id: `${ID}.rename`,
@@ -2803,6 +3487,7 @@ function activate(api) {
 		settings: EXPORT_SETTINGS,
 		process: (blob, photo, settings) => embedForExport(blob, photo, settings)
 	});
+	api.registerSettings(settingsContribution);
 }
 
 //#endregion

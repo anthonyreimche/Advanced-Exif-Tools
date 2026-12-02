@@ -35,7 +35,7 @@ export function ToolsPanel(): React.ReactElement {
   }, []);
 
   return (
-    <div style={{ padding: 10 }}>
+    <div style={{ padding: 12 }}>
       <Stack gap={10}>
         <SegmentedControl
           value={tab}

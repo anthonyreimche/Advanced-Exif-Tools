@@ -74,9 +74,11 @@ function exifDateToIso(s: string): string {
 /** Decimal degrees → XMP "DDD,MM.mmmmH" form. */
 function decimalToXmp(value: number, positive: string, negative: string): string {
   const ref = value < 0 ? negative : positive;
-  const abs = Math.abs(value);
-  const deg = Math.floor(abs);
-  const min = (abs - deg) * 60;
+  // Rounded once, in 1/10000 minute, so a carry lands in the degrees instead of
+  // printing 60 minutes.
+  const tenThousandths = Math.round(Math.abs(value) * 600_000);
+  const deg = Math.floor(tenThousandths / 600_000);
+  const min = (tenThousandths % 600_000) / 10_000;
   return `${deg},${min.toFixed(4)}${ref}`;
 }
 
