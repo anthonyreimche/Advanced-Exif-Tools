@@ -39,6 +39,8 @@ export interface WriteResult {
   ok: boolean;
   mode: WriteMode;
   reason?: string;
+  /** The file couldn't be edited in place, so the edit went to a sidecar. */
+  fellBack?: boolean;
 }
 
 function extOf(filename: string): string {
@@ -347,7 +349,7 @@ async function updateCatalog(written: Written[]): Promise<void> {
   } catch (e) {
     for (const w of written) {
       w.result.ok = false;
-      w.result.reason = e instanceof Error ? e.message : "Catalogue update failed";
+      w.result.reason = e instanceof Error ? e.message : api.i18n.t("Catalogue update failed");
     }
   }
 }
@@ -382,18 +384,18 @@ export async function applyMetadata(
 
     if (photo.copyOf) {
       // A copy shares its master's file and sidecar; writing would change the master.
-      results.push({ id: photo.id, name: photo.filename, ok: false, mode: "sidecar", reason: "Virtual copy (edit the original)" });
+      results.push({ id: photo.id, name: photo.filename, ok: false, mode: "sidecar", reason: api.i18n.t("Virtual copy (edit the original)") });
       done++;
       continue;
     }
     if (!fileEdit && !hasIptcEdit(own)) {
-      const reason = dateOp.kind === "shift" ? "no capture time to shift" : "nothing to change";
+      const reason = dateOp.kind === "shift" ? api.i18n.t("no capture time to shift") : api.i18n.t("nothing to change");
       results.push({ id: photo.id, name: photo.filename, ok: true, mode: "unchanged", reason });
       done++;
       continue;
     }
     if (!photo.fileHandle && !photo.directoryHandle) {
-      results.push({ id: photo.id, name: photo.filename, ok: false, mode: "sidecar", reason: "No file handle" });
+      results.push({ id: photo.id, name: photo.filename, ok: false, mode: "sidecar", reason: api.i18n.t("No file handle") });
       done++;
       continue;
     }
@@ -402,6 +404,7 @@ export async function applyMetadata(
     const inPlace = fileEdit && !!photo.fileHandle && ["jpg", "jpeg", "tif", "tiff"].includes(ext);
     let mode: WriteMode = inPlace ? "in-place" : "sidecar";
     let reason: string | undefined;
+    let fellBack = false;
 
     try {
       let wroteFile = false;
@@ -415,19 +418,23 @@ export async function applyMetadata(
           // In-place refused (unsupported layout / verification) — degrade to a
           // sidecar so the edit is never lost and the original is never risked.
           mode = "sidecar";
-          reason = e instanceof Error ? `In-place unavailable: ${e.message} — wrote sidecar` : "Wrote sidecar";
+          fellBack = true;
+          reason =
+            e instanceof Error
+              ? api.i18n.t("In-place unavailable: {message} — wrote sidecar", { message: e.message })
+              : api.i18n.t("Wrote sidecar");
           await writeSidecar(photo, own, dateStr);
         }
       } else {
         await writeSidecar(photo, own, dateStr);
       }
-      const result: WriteResult = { id: photo.id, name: photo.filename, ok: true, mode, reason };
+      const result: WriteResult = { id: photo.id, name: photo.filename, ok: true, mode, reason, ...(fellBack ? { fellBack } : {}) };
       if (wroteFile && hasIptcEdit(own)) {
         try {
           await writeSidecar(photo, { iptc: own.iptc }, null);
         } catch (e) {
           result.ok = false;
-          result.reason = `EXIF written, but the IPTC sidecar failed: ${e instanceof Error ? e.message : String(e)}`;
+          result.reason = api.i18n.t("EXIF written, but the IPTC sidecar failed: {message}", { message: e instanceof Error ? e.message : String(e) });
         }
       }
       results.push(result);
@@ -444,7 +451,7 @@ export async function applyMetadata(
         name: photo.filename,
         ok: false,
         mode,
-        reason: e instanceof Error ? e.message : "Write failed",
+        reason: e instanceof Error ? e.message : api.i18n.t("Write failed"),
       });
     }
     done++;

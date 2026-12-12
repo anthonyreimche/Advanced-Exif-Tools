@@ -31,6 +31,7 @@ const PREVIEW_LIMIT = 8;
 export function RenameTab(): React.ReactElement {
   const { Button, TextInput, NumberInput, SegmentedControl, Select, Section, Field, Row, Stack, LoadingDots, Text, Callout } = ui;
   const targets = api.catalog.useTargetPhotos();
+  const t = api.i18n.useT();
 
   const [opts, setOpts] = React.useState<RenameOptions>(() =>
     api.settings.get<RenameOptions>(OPTS_KEY, DEFAULT_OPTIONS),
@@ -71,7 +72,7 @@ export function RenameTab(): React.ReactElement {
     if (!missing.length) return;
     let live = true;
     void harvestSubsec(missing).then(() => {
-      if (live) setSubsecTick((t) => t + 1);
+      if (live) setSubsecTick((tick) => tick + 1);
     });
     return () => { live = false; };
   }, [wantsSubsec, targets]);
@@ -90,7 +91,7 @@ export function RenameTab(): React.ReactElement {
     targets.length > 0 && active.length > 0 && plan.duplicates.length === 0 &&
     !applying && !readingSubsec;
 
-  const insertToken = (t: string) => set({ template: opts.template + t });
+  const insertToken = (token: string) => set({ template: opts.template + token });
 
   // Electron blocks window.prompt(), so the name comes from an inline field.
   const savePreset = () => {
@@ -110,10 +111,11 @@ export function RenameTab(): React.ReactElement {
   };
 
   const applyPreset = (name: string) => {
-    const p = [...BUILTIN_PRESETS, ...userPresets].find((x) => x.name === name);
+    const builtIn = BUILTIN_PRESETS.find((x) => x.name === name);
+    const p = builtIn ?? userPresets.find((x) => x.name === name);
     if (p) {
       set({ ...p.opts });
-      setPresetName(name); // so it can be re-saved / deleted
+      setPresetName(builtIn ? t(name) : name); // so it can be re-saved / deleted
     }
   };
 
@@ -121,16 +123,32 @@ export function RenameTab(): React.ReactElement {
 
   const run = async () => {
     setApplying(true);
-    const notice = ui.notify({ message: "Renaming", progress: 0 });
+    const notice = ui.notify({ message: t("Renaming"), progress: 0 });
     try {
       const outcome = await applyRename(plan, (p) => notice.update({ progress: p.total ? p.done / p.total : 0 }));
+      const counts = {
+        renamed: outcome.renamed,
+        skipped: outcome.skipped.length,
+        failed: outcome.failed.length,
+        reasons: outcome.failed.slice(0, 2).map((f) => f.reason).join("; "),
+      };
+      const renamed = outcome.failed.length
+        ? outcome.skipped.length
+          ? t("Renamed {renamed}, skipped {skipped}, failed {failed}: {reasons}", counts)
+          : t("Renamed {renamed}, failed {failed}: {reasons}", counts)
+        : outcome.skipped.length
+          ? t("Renamed {renamed}, skipped {skipped}.", counts)
+          : t("Renamed {renamed}.", counts);
       const stranded = outcome.sidecars.length
-        ? ` ${outcome.sidecars.length} .xmp sidecar${outcome.sidecars.length === 1 ? "" : "s"} kept the old name: ${outcome.sidecars.slice(0, 2).map((f) => f.reason).join("; ")}.`
-        : "";
+        ? t("{count} .xmp sidecars kept the old name: {reasons}.", {
+            count: outcome.sidecars.length,
+            reasons: outcome.sidecars.slice(0, 2).map((f) => f.reason).join("; "),
+          })
+        : null;
       notice.update({
         progress: null,
         tone: outcome.failed.length || outcome.sidecars.length ? "warning" : "success",
-        message: `Renamed ${outcome.renamed}${outcome.skipped.length ? `, skipped ${outcome.skipped.length}` : ""}${outcome.failed.length ? `, failed ${outcome.failed.length}: ${outcome.failed.slice(0, 2).map((f) => f.reason).join("; ")}` : "."}${stranded}`,
+        message: stranded ? `${renamed} ${stranded}` : renamed,
       });
     } catch (e) {
       notice.update({ progress: null, tone: "error", message: e instanceof Error ? e.message : String(e) });
@@ -141,26 +159,26 @@ export function RenameTab(): React.ReactElement {
 
   return (
     <Stack gap={12}>
-      <Section title="Template">
+      <Section title={t("Template")}>
         <Stack gap={8}>
           <TextInput
             value={opts.template}
             onChange={(v) => set({ template: v })}
-            title="Click a token below to add it. Anything else is kept as typed."
+            title={t("Click a token below to add it. Anything else is kept as typed.")}
             placeholder="{name}_{seq}"
           />
           {api.naming.tokens.map((g) => (
             <Field key={g.group} label={g.group}>
               <Row gap={4} wrap>
-                {g.tokens.map((t) => (
+                {g.tokens.map((token) => (
                   <Button
-                    key={t.insert}
+                    key={token.insert}
                     size="sm"
                     variant="secondary"
-                    onClick={() => insertToken(t.insert)}
-                    title={`${t.label} — e.g. ${t.sample}`}
+                    onClick={() => insertToken(token.insert)}
+                    title={t("{label} — e.g. {sample}", { label: token.label, sample: token.sample })}
                   >
-                    {t.insert}
+                    {token.insert}
                   </Button>
                 ))}
               </Row>
@@ -169,76 +187,88 @@ export function RenameTab(): React.ReactElement {
         </Stack>
       </Section>
 
-      <Section title="Numbering">
+      <Section title={t("Numbering")}>
         <Row gap={10} wrap>
-          <Field label="Start">
+          <Field label={t("Start")}>
             <NumberInput value={opts.seqStart} onChange={(v) => set({ seqStart: Math.max(0, Math.trunc(v)) })} min={0} step={1} width="64px" />
           </Field>
-          <Field label="Step">
+          <Field label={t("Step")}>
             <NumberInput value={opts.seqStep} onChange={(v) => set({ seqStep: seqStepOf(v) })} min={1} step={1} width="64px" />
           </Field>
-          <Field label="Digits">
+          <Field label={t("Digits")}>
             <NumberInput value={opts.seqPad} onChange={(v) => set({ seqPad: Math.min(8, Math.max(1, Math.trunc(v))) })} min={1} max={8} step={1} width="64px" />
           </Field>
-          <Field label="Case">
+          <Field label={t("Case")}>
             <SegmentedControl
               value={opts.caseMode}
               onChange={(v) => set({ caseMode: v as CaseMode })}
               options={[
-                { value: "asis", label: "Aa", title: "Keep case" },
-                { value: "lower", label: "aa", title: "Lowercase" },
-                { value: "upper", label: "AA", title: "Uppercase" },
+                { value: "asis", label: "Aa", title: t("Keep case") },
+                { value: "lower", label: "aa", title: t("Lowercase") },
+                { value: "upper", label: "AA", title: t("Uppercase") },
               ]}
             />
           </Field>
         </Row>
       </Section>
 
-      <Section title="Presets">
+      <Section title={t("Presets")}>
         <Stack gap={6}>
           <Select
             value=""
             onChange={applyPreset}
-            placeholder="Load a preset…"
+            placeholder={t("Load a preset…")}
             groups={[
-              { title: "Built-in", items: BUILTIN_PRESETS.map((p) => ({ value: p.name, label: p.name })) },
-              ...(userPresets.length ? [{ title: "Saved", items: userPresets.map((p) => ({ value: p.name, label: p.name })) }] : []),
+              { title: t("Built-in"), items: BUILTIN_PRESETS.map((p) => ({ value: p.name, label: t(p.name) })) },
+              ...(userPresets.length ? [{ title: t("Saved"), items: userPresets.map((p) => ({ value: p.name, label: p.name })) }] : []),
             ]}
           />
           <Row gap={6}>
             <div style={{ flex: 1 }}>
-              <TextInput value={presetName} onChange={setPresetName} placeholder="Save current as…" />
+              <TextInput value={presetName} onChange={setPresetName} placeholder={t("Save current as…")} />
             </div>
             <Button size="sm" onClick={savePreset} disabled={!presetName.trim()}>
-              {savedMatch ? "Update" : "Save"}
+              {savedMatch ? t("Update") : t("Save")}
             </Button>
             {savedMatch && (
-              <Button size="sm" variant="danger" onClick={deletePreset}>Delete</Button>
+              <Button size="sm" variant="danger" onClick={deletePreset}>{t("Delete")}</Button>
             )}
           </Row>
         </Stack>
       </Section>
 
-      <Section title={`Preview (${active.length} to rename)`}>
+      <Section title={t("Preview ({count} to rename)", { count: active.length })}>
         <Stack gap={8}>
-          {targets.length === 0 && <Text tone="muted">Select one or more photos in the grid.</Text>}
+          {targets.length === 0 && <Text tone="muted">{t("Select one or more photos in the grid.")}</Text>}
 
           {plan.unknownTokens.length > 0 && (
-            <Callout tone="warning">Unknown token{plan.unknownTokens.length > 1 ? "s" : ""}: {plan.unknownTokens.map((t) => `{${t}}`).join(", ")} — resolved to nothing.</Callout>
+            <Callout tone="warning">
+              {t("Unknown tokens: {tokens} — resolved to nothing.", {
+                count: plan.unknownTokens.length,
+                tokens: plan.unknownTokens.map((token) => `{${token}}`).join(", "),
+              })}
+            </Callout>
           )}
-          {showReadingSubsec && <Text tone="muted"><LoadingDots label="Reading subsecond timestamps" /></Text>}
+          {showReadingSubsec && <Text tone="muted"><LoadingDots label={t("Reading subsecond timestamps")} /></Text>}
           {lackingSubsec > 0 && (
             <Text tone="muted">
               {lackingSubsec === subsecCandidates.length
-                ? "None of the selected files have a subsecond capture time — {subsec} resolves to nothing."
-                : `${lackingSubsec} of ${subsecCandidates.length} selected files have no subsecond capture time — {subsec} resolves to nothing for ${lackingSubsec === 1 ? "that file" : "those files"}.`}
+                ? t("None of the selected files have a subsecond capture time — {subsec} resolves to nothing.")
+                : t("{count} of {total} selected files have no subsecond capture time — {subsec} resolves to nothing for those files.", {
+                    count: lackingSubsec,
+                    total: subsecCandidates.length,
+                  })}
             </Text>
           )}
           {plan.duplicates.length > 0 && !readingSubsec && (
-            <Callout tone="error">Template produces duplicate names (add {"{seq}"} or {"{letter}"}): {plan.duplicates.slice(0, 3).join(", ")}{plan.duplicates.length > 3 ? "…" : ""}</Callout>
+            <Callout tone="error">
+              {t("Template produces duplicate names (add {seq} or {letter}): {names}", {
+                names: plan.duplicates.slice(0, 3).join(", ") + (plan.duplicates.length > 3 ? "…" : ""),
+              })}
+            </Callout>
           )}
           {plan.needsTempPass && active.length > 0 && (
-            <Callout tone="info">Names overlap the current set — a safe two-pass rename will be used.</Callout>
+            <Callout tone="info">{t("Names overlap the current set — a safe two-pass rename will be used.")}</Callout>
           )}
 
           {/* The new name is what needs checking, so it is never squeezed
@@ -275,18 +305,23 @@ export function RenameTab(): React.ReactElement {
                   </div>
                 </div>
               ))}
-              {active.length > PREVIEW_LIMIT && <Text tone="muted">…and {active.length - PREVIEW_LIMIT} more</Text>}
+              {active.length > PREVIEW_LIMIT && <Text tone="muted">{t("…and {count} more", { count: active.length - PREVIEW_LIMIT })}</Text>}
             </div>
           )}
 
           {skipped.length > 0 && (
-            <Text tone="muted">{skipped.length} skipped: {skipped.slice(0, 3).map((s) => `${s.oldName} (${s.skip})`).join("; ")}{skipped.length > 3 ? "…" : ""}</Text>
+            <Text tone="muted">
+              {t("{count} skipped: {files}", {
+                count: skipped.length,
+                files: skipped.slice(0, 3).map((s) => `${s.oldName} (${s.skip})`).join("; ") + (skipped.length > 3 ? "…" : ""),
+              })}
+            </Text>
           )}
         </Stack>
       </Section>
 
       <Button variant="primary" full disabled={!canApply} onClick={run}>
-        {applying ? "Renaming…" : active.length === 0 ? "Rename files" : `Rename ${active.length} file${active.length === 1 ? "" : "s"}`}
+        {applying ? t("Renaming…") : active.length === 0 ? t("Rename files") : t("Rename {count} files", { count: active.length })}
       </Button>
     </Stack>
   );

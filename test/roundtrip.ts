@@ -32,9 +32,44 @@ import { RenameTab } from "../src/rename/RenameTab";
 import { MetadataTab, TagDump, segmentsFit, nameWords } from "../src/metadata/MetadataTab";
 import { ToolsPanel } from "../src/Panel";
 import type { CatalogPhoto, NoticeOptions, RenamePhotoResult, SafelightAPI } from "../src/safelight";
+import { COPYRIGHT_STATUS_OPTIONS } from "../src/metadata/iptc";
+import { LATITUDE, LONGITUDE, SHIFT_HOURS, SHIFT_MINUTES, dateInputError } from "../src/metadata/model";
+import manifest from "../safelight.json";
+import enMessages from "../locales/en.json";
+import frMessages from "../locales/fr.json";
+import deMessages from "../locales/de.json";
+import zhHansMessages from "../locales/zh-Hans.json";
+import zhHantMessages from "../locales/zh-Hant.json";
+import { readdirSync, readFileSync } from "node:fs";
 
 /** Core's real naming engine, as the host hands it to an extension. */
 const coreNaming = { tokens: NAME_TOKENS, render: renderName, renderFolder, expand: expandName, unknownTokens };
+
+/** A locale file's message: text, or plural forms picked by `count`. */
+type Message = string | ({ other: string } & Partial<Record<string, string>>);
+type Messages = Readonly<Record<string, Message>>;
+
+/** api.i18n as core gives it: `messages` (the language's locale file) first,
+ *  then en.json's plural forms, then the key; placeholders filled, one with no
+ *  value left as written. Every key asked for lands in `asked`. */
+function fakeI18n(language = "en", messages: Messages = {}, asked = new Set<string>()) {
+  const english: Messages = enMessages;
+  const t = (key: string, values?: Readonly<Record<string, string | number>>): string => {
+    asked.add(key);
+    const message = messages[key] ?? english[key] ?? key;
+    const count = values?.count;
+    const text =
+      typeof message === "string"
+        ? message
+        : typeof count === "number"
+          ? (message[new Intl.PluralRules(language).select(count)] ?? message.other)
+          : message.other;
+    return text.replace(/\{(\w+)\}/g, (token, name: string) => (values?.[name] === undefined ? token : String(values[name])));
+  };
+  return { t, useT: () => t, language: () => language, useLanguage: () => language, onChange: () => () => undefined, asked };
+}
+
+const englishI18n = fakeI18n();
 
 let passed = 0;
 let failed = 0;
@@ -107,16 +142,19 @@ function panelHost(
     renamePhoto = async (_id: string, base: string): Promise<RenamePhotoResult> => ({ ok: true, filename: `${base}.JPG` }),
     react = fakeReact,
     panelOpen = false,
+    i18n = fakeI18n(),
   }: {
     template?: string;
     renamePhoto?: (id: string, base: string) => Promise<RenamePhotoResult>;
     react?: unknown;
     panelOpen?: boolean;
+    i18n?: ReturnType<typeof fakeI18n>;
   } = {},
 ) {
   const writes: unknown[] = [];
   const toggled: string[] = [];
-  const menus: { onClick(ids: string[]): void }[] = [];
+  const menus: { label: string | ((ids: string[]) => string); onClick(ids: string[]): void }[] = [];
+  const registered: string[] = [];
   const notices: NoticeCall[] = [];
   const settingsSections: { fields: { key: string; type: string; default: unknown; options?: { value: string }[] }[] }[] = [];
   const settings = new Map<string, unknown>([["rename.options", { ...DEFAULT_OPTIONS, template }]]);
@@ -130,6 +168,7 @@ function panelHost(
   const api = {
     react,
     naming: coreNaming,
+    i18n,
     ui: {
       tokens: TOKENS,
       ...KIT,
@@ -150,13 +189,15 @@ function panelHost(
     stores: { useCatalogStore: { setState: (s: unknown) => void writes.push(s), getState: () => catalog } },
     catalog: { useTargetPhotos: () => targets, renamePhoto },
     dock: { togglePanel: (id: string) => void toggled.push(id), isPanelOpen: () => panelOpen },
-    registerPanel: () => undefined,
-    registerGridMenuItem: (c: { onClick(ids: string[]): void }) => void menus.push(c),
+    registerPanel: (c: { title: string }) => void registered.push(c.title),
+    registerGridMenuItem: (c: (typeof menus)[number]) => void menus.push(c),
     registerCatalogHooks: () => undefined,
-    registerExportProcessor: () => undefined,
+    // Safelight 3.2.11 translates a processor's settings fields too.
+    registerExportProcessor: (c: { label: string; settings?: { label: string; hint?: string }[] }) =>
+      void registered.push(c.label, ...(c.settings ?? []).flatMap((f) => (f.hint ? [f.label, f.hint] : [f.label]))),
     registerSettings: (c: (typeof settingsSections)[number]) => void settingsSections.push(c),
   };
-  return { api: api as unknown as SafelightAPI, writes, toggled, menus, notices, settingsSections };
+  return { api: api as unknown as SafelightAPI, writes, toggled, menus, notices, settingsSections, registered, asked: i18n.asked };
 }
 
 function applyButton(tree: unknown): Drawn {
@@ -593,7 +634,7 @@ function fakePhoto(over: Partial<CatalogPhoto>): CatalogPhoto {
 
 function testRename(): void {
   console.log("Rename planner:");
-  initRuntime({ naming: coreNaming } as unknown as SafelightAPI);
+  initRuntime({ naming: coreNaming, i18n: englishI18n } as unknown as SafelightAPI);
   const photos = [
     fakePhoto({ id: "1", filename: "a.NEF", folder: "T", exif: { cameraModel: "Z8", dateTimeOriginal: "2026:06:30 14:05:42" } }),
     fakePhoto({ id: "2", filename: "b.NEF", folder: "T", exif: { cameraModel: "Z8", dateTimeOriginal: "2026:06:30 14:06:00" } }),
@@ -632,7 +673,7 @@ function buildSubsecTiff(tags: { tag: number; value: string }[]): Uint8Array {
 
 function testSubsec(): void {
   console.log("Subsecond token:");
-  initRuntime({ naming: coreNaming } as unknown as SafelightAPI);
+  initRuntime({ naming: coreNaming, i18n: englishI18n } as unknown as SafelightAPI);
   const burstShot = (id: string, name: string) =>
     fakePhoto({ id, filename: name, folder: "T", exif: { dateTimeOriginal: "2026:07:15 12:08:41" } });
   const opts = { ...DEFAULT_OPTIONS, template: "{yyyy}{mon}{day}_{hour}{min}{sec}.{subsec}" };
@@ -774,6 +815,7 @@ function installFakeApi(
   };
   initRuntime({
     naming: coreNaming,
+    i18n: englishI18n,
     stores: { useCatalogStore: { getState: () => state } },
     catalog: { renamePhoto },
   } as unknown as SafelightAPI);
@@ -1129,7 +1171,7 @@ function testJpegEmbed(): void {
 
 function testCaptionTokens(): void {
   console.log("Caption variables:");
-  initRuntime({ naming: coreNaming } as unknown as SafelightAPI);
+  initRuntime({ naming: coreNaming, i18n: englishI18n } as unknown as SafelightAPI);
   const p = fakePhoto({
     filename: "DSC_0042.NEF",
     exif: { dateTimeOriginal: "2026:06:30 14:05:42", shutterSpeed: "1/250", cameraModel: "Z8" },
@@ -1887,7 +1929,7 @@ function testBinaryTags(): void {
 
 function testSubsecNeedsCaptureTime(): void {
   console.log("Subseconds pair only with a catalogue capture time:");
-  initRuntime({ naming: coreNaming } as unknown as SafelightAPI);
+  initRuntime({ naming: coreNaming, i18n: englishI18n } as unknown as SafelightAPI);
   const opts = { ...DEFAULT_OPTIONS, template: "{yyyy}{mon}{day}_{hour}{min}{sec}.{subsec}" };
   const undated = fakePhoto({ id: "rw2", filename: "P1.rw2", dateCreated: Date.parse("2026-12-01T08:31:13"), exif: {} } as Partial<CatalogPhoto>);
   const name = renderTemplate(undated, 0, opts, new Map([["rw2", "697"]]));
@@ -2056,7 +2098,7 @@ function testNumberingClamps(): void {
   type("Step", 2.9);
   ok("a fractional step is truncated", valueOf("Step") === 2, String(valueOf("Step")));
 
-  initRuntime({ naming: coreNaming } as unknown as SafelightAPI);
+  initRuntime({ naming: coreNaming, i18n: englishI18n } as unknown as SafelightAPI);
   const saved = { ...DEFAULT_OPTIONS, template: "img_{seq}", seqStart: 1, seqStep: -1 };
   const plan = planRename(["shot2.jpg", "shot3.jpg", "teapot.jpg"].map((f, i) => fakePhoto({ id: `s${i}`, filename: f, folder: "T" })), saved);
   ok("a negative step saved by an earlier version still counts up", plan.items.map((i) => i.newName).join(",") === "img_001.jpg,img_002.jpg,img_003.jpg", JSON.stringify(plan.items.map((i) => i.newName)));
@@ -2291,6 +2333,100 @@ function testTemplateNameFits(): void {
   ok("what Save keeps is a tooltip", String(input?.props?.title).includes("fields you filled in or changed"), String(input?.props?.title));
 }
 
+// ── languages (Safelight 3.2.11, #326) ───────────────────────────────────────
+// Text is keyed by the English: the panels read it through api.i18n, and what
+// the extension registers (the panel's title, the export processor's label,
+// Preferences ▸ Advanced EXIF Tools) Safelight translates under the same keys.
+// The grid menu's labels are worked out per menu, so they ask api.i18n
+// themselves. Every locale file translates every key the extension shows;
+// en.json holds only the English plural forms.
+
+const LOCALES: Record<string, Messages> = { en: enMessages, fr: frMessages, de: deMessages, "zh-Hans": zhHansMessages, "zh-Hant": zhHantMessages };
+const placeholderNames = (text: string) => [...text.matchAll(/\{(\w+)\}/g)].map((m) => m[1]).sort().join(",");
+const forms = (message: Message): string[] => (typeof message === "string" ? [message] : Object.values(message).filter((f): f is string => f !== undefined));
+
+/** Every key the source asks api.i18n for in so many words: t("…"). */
+function literalKeys(dir = new URL("../src/", import.meta.url), keys = new Set<string>()): Set<string> {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) literalKeys(new URL(`${entry.name}/`, dir), keys);
+    else if (/\.tsx?$/.test(entry.name) && !entry.name.endsWith(".d.ts")) {
+      for (const m of readFileSync(new URL(entry.name, dir), "utf8").matchAll(/\bt\(\s*"((?:[^"\\]|\\.)*)"/g)) keys.add(JSON.parse(`"${m[1]}"`));
+    }
+  }
+  return keys;
+}
+
+/** Every key the extension shows: its literal keys, what it registers, what
+ *  its panels ask for, and the tables and messages they look up. */
+function shownKeys(): Set<string> {
+  const keys = literalKeys();
+  keys.add(manifest.name);
+  const host = panelHost([fakePhoto({ id: "l1", filename: "a.JPG" }), fakePhoto({ id: "l2", filename: "b.JPG" })]);
+  initRuntime(host.api);
+  activate(host.api);
+  for (const k of host.registered) keys.add(k);
+  const sections = host.settingsSections as unknown as { title: string; fields: { label: string; hint?: string; options?: { label: string }[] }[] }[];
+  for (const s of sections) {
+    keys.add(s.title);
+    for (const f of s.fields) {
+      keys.add(f.label);
+      if (f.hint) keys.add(f.hint);
+      for (const o of f.options ?? []) keys.add(o.label);
+    }
+  }
+  for (const m of host.menus) if (typeof m.label === "function") for (const ids of [["l1"], ["l1", "l2"]]) m.label(ids);
+  ToolsPanel();
+  RenameTab();
+  MetadataTab();
+  for (const k of host.asked) keys.add(k);
+  for (const f of IPTC_FIELDS) keys.add(f.label);
+  for (const o of COPYRIGHT_STATUS_OPTIONS) keys.add(o.label);
+  for (const r of [LATITUDE, LONGITUDE, SHIFT_HOURS, SHIFT_MINUTES]) keys.add(r.label);
+  for (const typed of ["2026:02:30 10:00:00", "soon"]) keys.add(dateInputError(typed) ?? "");
+  return keys;
+}
+
+async function testLanguages(): Promise<void> {
+  console.log("Languages:");
+  const files = readdirSync(new URL("../locales/", import.meta.url)).map((f) => f.replace(/\.json$/, "")).sort();
+  ok("declares the languages it ships", JSON.stringify([...manifest.languages.available].sort()) === JSON.stringify(files), JSON.stringify(files));
+  ok("needs the Safelight that reads them", manifest.minAppVersion === "3.2.11");
+
+  const keys = shownKeys();
+  for (const code of manifest.languages.available.filter((c) => c !== "en")) {
+    const table = LOCALES[code];
+    const missing = [...keys].filter((k) => !(k in table));
+    const unused = Object.keys(table).filter((k) => !keys.has(k));
+    const misplaced = [...keys].filter((k) => k in table && forms(table[k]).some((f) => placeholderNames(f) !== placeholderNames(k)));
+    ok(`${code} translates every key it shows`, missing.length === 0, JSON.stringify(missing));
+    ok(`${code} has no unused keys`, unused.length === 0, JSON.stringify(unused));
+    ok(`${code} keeps each key's placeholders`, misplaced.length === 0, JSON.stringify(misplaced));
+  }
+  const english = Object.entries(enMessages as Messages);
+  ok("English gives only plural forms of keys it shows",
+    english.every(([k, m]) => keys.has(k) && typeof m === "object" && forms(m).every((f) => placeholderNames(f) === placeholderNames(k))));
+
+  const fr = frMessages as Record<string, string>;
+  const host = panelHost([fakePhoto({ id: "f1", filename: "a.JPG" }), fakePhoto({ id: "f2", filename: "b.JPG" })], { i18n: fakeI18n("fr", frMessages) });
+  initRuntime(host.api);
+  activate(host.api);
+  const rename = RenameTab();
+  const titles = findDrawn(rename, (d) => d.type === "Section").map((d) => d.props?.title);
+  ok("the Rename tab's sections are in the language in use", titles.includes(fr.Numbering) && titles.includes("Aperçu (2 à renommer)"), JSON.stringify(titles));
+  ok("its Apply button counts in the language in use", drawnText(applyButton(rename)).text.join("") === "Renommer 2 fichiers", JSON.stringify(drawnText(applyButton(rename)).text));
+  const menu = host.menus[0].label;
+  ok("the grid menu's labels are in the language in use", typeof menu === "function" && menu(["f1", "f2"]) === "Renommer par lot… (2)" && menu(["f1"]) === fr["Rename with template…"]);
+  await (applyButton(rename).props!.onClick as () => Promise<void>)();
+  ok("the run's notice is in the language in use", lastNotice(host.notices)?.message === "Fichiers renommés : 2.", JSON.stringify(lastNotice(host.notices)));
+
+  const de = deMessages as Record<string, string>;
+  initRuntime(panelHost([fakePhoto({ id: "d1", filename: "a.JPG" })], { i18n: fakeI18n("de", deMessages) }).api);
+  const meta = MetadataTab();
+  const labels = findDrawn(meta, (d) => d.type === "Field").map((d) => d.props?.label);
+  ok("the Metadata tab's fields are in the language in use", labels.includes(de.Creator) && labels.includes(de["Capture time"]) && !labels.includes("Creator"), JSON.stringify(labels));
+  ok("…and its Apply button", drawnText(applyButton(meta)).text.join("") === "Auf 1 Foto anwenden", JSON.stringify(drawnText(applyButton(meta)).text));
+}
+
 console.log("\nAdvanced EXIF Tools — verification\n");
 testTiffRoundtrip();
 testJpeg();
@@ -2345,5 +2481,6 @@ testRenamePreviewLayoutPreference();
 testGpsMinutesCarry();
 testRenameButtonWithNothingToRename();
 testNumberingClamps();
+await testLanguages();
 console.log(`\n${passed} passed, ${failed} failed\n`);
 if (failed > 0) throw new Error(`${failed} checks failed`);

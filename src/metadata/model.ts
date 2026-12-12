@@ -4,6 +4,7 @@
 import type { CatalogPhoto } from "../safelight";
 import { expandTokens } from "../rename/engine";
 import type { IptcValues } from "./iptc";
+import { english, type Translate } from "../text";
 
 /** Descriptive / rights / authorship fields. A present key means "write this";
  *  an empty string means "clear the tag". Absent keys are left untouched, so a
@@ -119,10 +120,10 @@ export const SHIFT_HOURS: NumberRange = { label: "Hours", min: 0, max: 72 };
 export const SHIFT_MINUTES: NumberRange = { label: "Minutes", min: 0, max: 59 };
 
 /** A message for each value outside its range. */
-export function rangeErrors(fields: [NumberRange, number][]): string[] {
+export function rangeErrors(fields: [NumberRange, number][], t: Translate = english): string[] {
   return fields
     .filter(([r, v]) => !(v >= r.min && v <= r.max))
-    .map(([r]) => `${r.label} must be between ${r.min} and ${r.max}.`);
+    .map(([r]) => t("{label} must be between {min} and {max}.", { label: t(r.label), min: r.min, max: r.max }));
 }
 
 /** Why `edits` can't be written as coordinates, or null when they can. */

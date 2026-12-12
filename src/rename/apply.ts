@@ -92,10 +92,12 @@ export async function applyRename(
         // temporary name.
         const origBase = it.oldName.replace(/\.[^.]+$/, "");
         const restored = await rename(it.id, origBase, it.oldName, outcome.sidecars);
-        const reason = r.reason ?? "Rename failed.";
+        const reason = r.reason ?? api.i18n.t("Rename failed.");
         outcome.failed.push({
           name: it.oldName,
-          reason: restored.ok ? reason : `${reason} Restoring the name failed too, so it was left as ${tempName}.`,
+          reason: restored.ok
+            ? reason
+            : api.i18n.t("{reason} Restoring the name failed too, so it was left as {name}.", { reason, name: tempName }),
         });
       }
       done++;
@@ -105,7 +107,7 @@ export async function applyRename(
       report(it.newName);
       const r = await rename(it.id, it.newBase, it.oldName, outcome.sidecars);
       if (r.ok) outcome.renamed++;
-      else outcome.failed.push({ name: it.oldName, reason: r.reason ?? "Rename failed." });
+      else outcome.failed.push({ name: it.oldName, reason: r.reason ?? api.i18n.t("Rename failed.") });
       done++;
     }
   }

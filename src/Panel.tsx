@@ -1,7 +1,7 @@
 // Panel root: a two-tab shell (Rename / Metadata). A grid-menu action can nudge
 // the visible tab via requestTab(); the panel picks it up on its next render.
 
-import { React, ui } from "./rt";
+import { React, api, ui } from "./rt";
 import { RenameTab } from "./rename/RenameTab";
 import { MetadataTab } from "./metadata/MetadataTab";
 
@@ -19,6 +19,7 @@ export function requestTab(tab: PanelTab): void {
 export function ToolsPanel(): React.ReactElement {
   const { SegmentedControl, Stack } = ui;
   const [tab, setTab] = React.useState<PanelTab>("rename");
+  const t = api.i18n.useT();
 
   React.useEffect(() => {
     const apply = () => {
@@ -41,8 +42,8 @@ export function ToolsPanel(): React.ReactElement {
           value={tab}
           onChange={(v) => setTab(v as PanelTab)}
           options={[
-            { value: "rename", label: "Rename" },
-            { value: "metadata", label: "Metadata" },
+            { value: "rename", label: t("Rename") },
+            { value: "metadata", label: t("Metadata") },
           ]}
         />
         {tab === "rename" ? <RenameTab /> : <MetadataTab />}

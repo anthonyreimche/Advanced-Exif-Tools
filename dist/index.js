@@ -95,8 +95,8 @@ function planRename(targets, opts, subsecById) {
 			newBase,
 			unchanged: newName === photo.filename
 		};
-		if (photo.copyOf) item.skip = "Virtual copy (rename the original)";
-		else if (!newBase) item.skip = "Template produced an empty name";
+		if (photo.copyOf) item.skip = api.i18n.t("Virtual copy (rename the original)");
+		else if (!newBase) item.skip = api.i18n.t("Template produced an empty name");
 		return item;
 	});
 	const folderById = new Map(targets.map((p) => [p.id, p.folder]));
@@ -1108,6 +1108,11 @@ async function harvestSubsec(photos) {
 }
 
 //#endregion
+//#region src/text.ts
+/** The English text, its placeholders filled; one with no value stays as written. */
+const english = (key, values) => key.replace(/\{(\w+)\}/g, (token, name) => values?.[name] === void 0 ? token : String(values[name]));
+
+//#endregion
 //#region src/metadata/model.ts
 /** `edits` for one photo of a batch: {tokens} in its text fields resolved for
 *  `photo` at position `index`, and the result trimmed. EXIF readers trim text
@@ -1196,8 +1201,12 @@ const SHIFT_MINUTES = {
 	max: 59
 };
 /** A message for each value outside its range. */
-function rangeErrors(fields) {
-	return fields.filter(([r, v]) => !(v >= r.min && v <= r.max)).map(([r]) => `${r.label} must be between ${r.min} and ${r.max}.`);
+function rangeErrors(fields, t = english) {
+	return fields.filter(([r, v]) => !(v >= r.min && v <= r.max)).map(([r]) => t("{label} must be between {min} and {max}.", {
+		label: t(r.label),
+		min: r.min,
+		max: r.max
+	}));
 }
 /** Why `edits` can't be written as coordinates, or null when they can. */
 function coordinateError(edits) {
@@ -2212,7 +2221,7 @@ async function updateCatalog(written) {
 	} catch (e) {
 		for (const w of written) {
 			w.result.ok = false;
-			w.result.reason = e instanceof Error ? e.message : "Catalogue update failed";
+			w.result.reason = e instanceof Error ? e.message : api.i18n.t("Catalogue update failed");
 		}
 	}
 }
@@ -2241,13 +2250,13 @@ async function applyMetadata(targets, edits, dateOp, onProgress) {
 				name: photo.filename,
 				ok: false,
 				mode: "sidecar",
-				reason: "Virtual copy (edit the original)"
+				reason: api.i18n.t("Virtual copy (edit the original)")
 			});
 			done++;
 			continue;
 		}
 		if (!fileEdit && !hasIptcEdit(own)) {
-			const reason = dateOp.kind === "shift" ? "no capture time to shift" : "nothing to change";
+			const reason = dateOp.kind === "shift" ? api.i18n.t("no capture time to shift") : api.i18n.t("nothing to change");
 			results.push({
 				id: photo.id,
 				name: photo.filename,
@@ -2264,7 +2273,7 @@ async function applyMetadata(targets, edits, dateOp, onProgress) {
 				name: photo.filename,
 				ok: false,
 				mode: "sidecar",
-				reason: "No file handle"
+				reason: api.i18n.t("No file handle")
 			});
 			done++;
 			continue;
@@ -2278,6 +2287,7 @@ async function applyMetadata(targets, edits, dateOp, onProgress) {
 		].includes(ext);
 		let mode = inPlace ? "in-place" : "sidecar";
 		let reason;
+		let fellBack = false;
 		try {
 			let wroteFile = false;
 			if (inPlace && photo.fileHandle) {
@@ -2288,7 +2298,8 @@ async function applyMetadata(targets, edits, dateOp, onProgress) {
 					wroteFile = true;
 				} catch (e) {
 					mode = "sidecar";
-					reason = e instanceof Error ? `In-place unavailable: ${e.message} — wrote sidecar` : "Wrote sidecar";
+					fellBack = true;
+					reason = e instanceof Error ? api.i18n.t("In-place unavailable: {message} — wrote sidecar", { message: e.message }) : api.i18n.t("Wrote sidecar");
 					await writeSidecar(photo, own, dateStr);
 				}
 			} else await writeSidecar(photo, own, dateStr);
@@ -2297,13 +2308,14 @@ async function applyMetadata(targets, edits, dateOp, onProgress) {
 				name: photo.filename,
 				ok: true,
 				mode,
-				reason
+				reason,
+				...fellBack ? { fellBack } : {}
 			};
 			if (wroteFile && hasIptcEdit(own)) try {
 				await writeSidecar(photo, { iptc: own.iptc }, null);
 			} catch (e) {
 				result.ok = false;
-				result.reason = `EXIF written, but the IPTC sidecar failed: ${e instanceof Error ? e.message : String(e)}`;
+				result.reason = api.i18n.t("EXIF written, but the IPTC sidecar failed: {message}", { message: e instanceof Error ? e.message : String(e) });
 			}
 			results.push(result);
 			pending.push({
@@ -2322,7 +2334,7 @@ async function applyMetadata(targets, edits, dateOp, onProgress) {
 				name: photo.filename,
 				ok: false,
 				mode,
-				reason: e instanceof Error ? e.message : "Write failed"
+				reason: e instanceof Error ? e.message : api.i18n.t("Write failed")
 			});
 		}
 		done++;
@@ -2448,10 +2460,13 @@ async function applyRename(plan, onProgress) {
 			else {
 				const origBase = it.oldName.replace(/\.[^.]+$/, "");
 				const restored = await rename(it.id, origBase, it.oldName, outcome.sidecars);
-				const reason = r.reason ?? "Rename failed.";
+				const reason = r.reason ?? api.i18n.t("Rename failed.");
 				outcome.failed.push({
 					name: it.oldName,
-					reason: restored.ok ? reason : `${reason} Restoring the name failed too, so it was left as ${tempName}.`
+					reason: restored.ok ? reason : api.i18n.t("{reason} Restoring the name failed too, so it was left as {name}.", {
+						reason,
+						name: tempName
+					})
 				});
 			}
 			done++;
@@ -2462,7 +2477,7 @@ async function applyRename(plan, onProgress) {
 		if (r.ok) outcome.renamed++;
 		else outcome.failed.push({
 			name: it.oldName,
-			reason: r.reason ?? "Rename failed."
+			reason: r.reason ?? api.i18n.t("Rename failed.")
 		});
 		done++;
 	}
@@ -2544,6 +2559,7 @@ const PREVIEW_LIMIT = 8;
 function RenameTab() {
 	const { Button, TextInput, NumberInput, SegmentedControl, Select, Section, Field, Row, Stack, LoadingDots, Text, Callout } = ui;
 	const targets = api.catalog.useTargetPhotos();
+	const t = api.i18n.useT();
 	const [opts, setOpts] = React.useState(() => api.settings.get(OPTS_KEY, DEFAULT_OPTIONS));
 	const [layout, setLayout] = React.useState(() => api.settings.get(PREVIEW_LAYOUT_KEY, "fit"));
 	React.useEffect(() => api.settings.onChange((key, value) => {
@@ -2572,7 +2588,7 @@ function RenameTab() {
 		if (!missing.length) return;
 		let live = true;
 		harvestSubsec(missing).then(() => {
-			if (live) setSubsecTick((t) => t + 1);
+			if (live) setSubsecTick((tick) => tick + 1);
 		});
 		return () => {
 			live = false;
@@ -2588,7 +2604,7 @@ function RenameTab() {
 	const subsecCandidates = targets.filter((p) => !p.copyOf);
 	const lackingSubsec = wantsSubsec && !readingSubsec ? subsecCandidates.filter((p) => !subsecOf(p, subsecMap())).length : 0;
 	const canApply = targets.length > 0 && active.length > 0 && plan.duplicates.length === 0 && !applying && !readingSubsec;
-	const insertToken = (t) => set({ template: opts.template + t });
+	const insertToken = (token) => set({ template: opts.template + token });
 	const savePreset = () => {
 		const name = presetName.trim();
 		if (!name) return;
@@ -2607,26 +2623,37 @@ function RenameTab() {
 		setPresetName("");
 	};
 	const applyPreset = (name) => {
-		const p = [...BUILTIN_PRESETS, ...userPresets].find((x) => x.name === name);
+		const builtIn = BUILTIN_PRESETS.find((x) => x.name === name);
+		const p = builtIn ?? userPresets.find((x) => x.name === name);
 		if (p) {
 			set({ ...p.opts });
-			setPresetName(name);
+			setPresetName(builtIn ? t(name) : name);
 		}
 	};
 	const savedMatch = userPresets.some((p) => p.name === presetName.trim());
 	const run = async () => {
 		setApplying(true);
 		const notice = ui.notify({
-			message: "Renaming",
+			message: t("Renaming"),
 			progress: 0
 		});
 		try {
 			const outcome = await applyRename(plan, (p) => notice.update({ progress: p.total ? p.done / p.total : 0 }));
-			const stranded = outcome.sidecars.length ? ` ${outcome.sidecars.length} .xmp sidecar${outcome.sidecars.length === 1 ? "" : "s"} kept the old name: ${outcome.sidecars.slice(0, 2).map((f) => f.reason).join("; ")}.` : "";
+			const counts = {
+				renamed: outcome.renamed,
+				skipped: outcome.skipped.length,
+				failed: outcome.failed.length,
+				reasons: outcome.failed.slice(0, 2).map((f) => f.reason).join("; ")
+			};
+			const renamed = outcome.failed.length ? outcome.skipped.length ? t("Renamed {renamed}, skipped {skipped}, failed {failed}: {reasons}", counts) : t("Renamed {renamed}, failed {failed}: {reasons}", counts) : outcome.skipped.length ? t("Renamed {renamed}, skipped {skipped}.", counts) : t("Renamed {renamed}.", counts);
+			const stranded = outcome.sidecars.length ? t("{count} .xmp sidecars kept the old name: {reasons}.", {
+				count: outcome.sidecars.length,
+				reasons: outcome.sidecars.slice(0, 2).map((f) => f.reason).join("; ")
+			}) : null;
 			notice.update({
 				progress: null,
 				tone: outcome.failed.length || outcome.sidecars.length ? "warning" : "success",
-				message: `Renamed ${outcome.renamed}${outcome.skipped.length ? `, skipped ${outcome.skipped.length}` : ""}${outcome.failed.length ? `, failed ${outcome.failed.length}: ${outcome.failed.slice(0, 2).map((f) => f.reason).join("; ")}` : "."}${stranded}`
+				message: stranded ? `${renamed} ${stranded}` : renamed
 			});
 		} catch (e) {
 			notice.update({
@@ -2638,10 +2665,10 @@ function RenameTab() {
 			setApplying(false);
 		}
 	};
-	return /* @__PURE__ */ React.createElement(Stack, { gap: 12 }, /* @__PURE__ */ React.createElement(Section, { title: "Template" }, /* @__PURE__ */ React.createElement(Stack, { gap: 8 }, /* @__PURE__ */ React.createElement(TextInput, {
+	return /* @__PURE__ */ React.createElement(Stack, { gap: 12 }, /* @__PURE__ */ React.createElement(Section, { title: t("Template") }, /* @__PURE__ */ React.createElement(Stack, { gap: 8 }, /* @__PURE__ */ React.createElement(TextInput, {
 		value: opts.template,
 		onChange: (v) => set({ template: v }),
-		title: "Click a token below to add it. Anything else is kept as typed.",
+		title: t("Click a token below to add it. Anything else is kept as typed."),
 		placeholder: "{name}_{seq}"
 	}), api.naming.tokens.map((g) => /* @__PURE__ */ React.createElement(Field, {
 		key: g.group,
@@ -2649,66 +2676,69 @@ function RenameTab() {
 	}, /* @__PURE__ */ React.createElement(Row, {
 		gap: 4,
 		wrap: true
-	}, g.tokens.map((t) => /* @__PURE__ */ React.createElement(Button, {
-		key: t.insert,
+	}, g.tokens.map((token) => /* @__PURE__ */ React.createElement(Button, {
+		key: token.insert,
 		size: "sm",
 		variant: "secondary",
-		onClick: () => insertToken(t.insert),
-		title: `${t.label} — e.g. ${t.sample}`
-	}, t.insert))))))), /* @__PURE__ */ React.createElement(Section, { title: "Numbering" }, /* @__PURE__ */ React.createElement(Row, {
+		onClick: () => insertToken(token.insert),
+		title: t("{label} — e.g. {sample}", {
+			label: token.label,
+			sample: token.sample
+		})
+	}, token.insert))))))), /* @__PURE__ */ React.createElement(Section, { title: t("Numbering") }, /* @__PURE__ */ React.createElement(Row, {
 		gap: 10,
 		wrap: true
-	}, /* @__PURE__ */ React.createElement(Field, { label: "Start" }, /* @__PURE__ */ React.createElement(NumberInput, {
+	}, /* @__PURE__ */ React.createElement(Field, { label: t("Start") }, /* @__PURE__ */ React.createElement(NumberInput, {
 		value: opts.seqStart,
 		onChange: (v) => set({ seqStart: Math.max(0, Math.trunc(v)) }),
 		min: 0,
 		step: 1,
 		width: "64px"
-	})), /* @__PURE__ */ React.createElement(Field, { label: "Step" }, /* @__PURE__ */ React.createElement(NumberInput, {
+	})), /* @__PURE__ */ React.createElement(Field, { label: t("Step") }, /* @__PURE__ */ React.createElement(NumberInput, {
 		value: opts.seqStep,
 		onChange: (v) => set({ seqStep: seqStepOf(v) }),
 		min: 1,
 		step: 1,
 		width: "64px"
-	})), /* @__PURE__ */ React.createElement(Field, { label: "Digits" }, /* @__PURE__ */ React.createElement(NumberInput, {
+	})), /* @__PURE__ */ React.createElement(Field, { label: t("Digits") }, /* @__PURE__ */ React.createElement(NumberInput, {
 		value: opts.seqPad,
 		onChange: (v) => set({ seqPad: Math.min(8, Math.max(1, Math.trunc(v))) }),
 		min: 1,
 		max: 8,
 		step: 1,
 		width: "64px"
-	})), /* @__PURE__ */ React.createElement(Field, { label: "Case" }, /* @__PURE__ */ React.createElement(SegmentedControl, {
+	})), /* @__PURE__ */ React.createElement(Field, { label: t("Case") }, /* @__PURE__ */ React.createElement(SegmentedControl, {
 		value: opts.caseMode,
 		onChange: (v) => set({ caseMode: v }),
 		options: [
 			{
 				value: "asis",
 				label: "Aa",
-				title: "Keep case"
+				title: t("Keep case")
 			},
 			{
 				value: "lower",
 				label: "aa",
-				title: "Lowercase"
+				title: t("Lowercase")
 			},
 			{
 				value: "upper",
 				label: "AA",
-				title: "Uppercase"
+				title: t("Uppercase")
 			}
 		]
-	})))), /* @__PURE__ */ React.createElement(Section, { title: "Presets" }, /* @__PURE__ */ React.createElement(Stack, { gap: 6 }, /* @__PURE__ */ React.createElement(Select, {
+	})))), /* @__PURE__ */ React.createElement(Section, { title: t("Presets") }, /* @__PURE__ */ React.createElement(Stack, { gap: 6 }, /* @__PURE__ */ React.createElement(Select, {
 		value: "",
 		onChange: applyPreset,
-		placeholder: "Load a preset…",
+		placeholder: t("Load a preset…"),
 		groups: [{
-			title: "Built-in",
+			title: t("Built-in"),
 			items: BUILTIN_PRESETS.map((p) => ({
 				value: p.name,
-				label: p.name
+				label: t(p.name)
 			}))
 		}, ...userPresets.length ? [{
-			title: "Saved",
+			title: t("Saved"),
 			items: userPresets.map((p) => ({
 				value: p.name,
 				label: p.name
@@ -2717,16 +2747,22 @@ function RenameTab() {
 	}), /* @__PURE__ */ React.createElement(Row, { gap: 6 }, /* @__PURE__ */ React.createElement("div", { style: { flex: 1 } }, /* @__PURE__ */ React.createElement(TextInput, {
 		value: presetName,
 		onChange: setPresetName,
-		placeholder: "Save current as…"
+		placeholder: t("Save current as…")
 	})), /* @__PURE__ */ React.createElement(Button, {
 		size: "sm",
 		onClick: savePreset,
 		disabled: !presetName.trim()
-	}, savedMatch ? "Update" : "Save"), savedMatch && /* @__PURE__ */ React.createElement(Button, {
+	}, savedMatch ? t("Update") : t("Save")), savedMatch && /* @__PURE__ */ React.createElement(Button, {
 		size: "sm",
 		variant: "danger",
 		onClick: deletePreset
-	}, "Delete")))), /* @__PURE__ */ React.createElement(Section, { title: `Preview (${active.length} to rename)` }, /* @__PURE__ */ React.createElement(Stack, { gap: 8 }, targets.length === 0 && /* @__PURE__ */ React.createElement(Text, { tone: "muted" }, "Select one or more photos in the grid."), plan.unknownTokens.length > 0 && /* @__PURE__ */ React.createElement(Callout, { tone: "warning" }, "Unknown token", plan.unknownTokens.length > 1 ? "s" : "", ": ", plan.unknownTokens.map((t) => `{${t}}`).join(", "), " — resolved to nothing."), showReadingSubsec && /* @__PURE__ */ React.createElement(Text, { tone: "muted" }, /* @__PURE__ */ React.createElement(LoadingDots, { label: "Reading subsecond timestamps" })), lackingSubsec > 0 && /* @__PURE__ */ React.createElement(Text, { tone: "muted" }, lackingSubsec === subsecCandidates.length ? "None of the selected files have a subsecond capture time — {subsec} resolves to nothing." : `${lackingSubsec} of ${subsecCandidates.length} selected files have no subsecond capture time — {subsec} resolves to nothing for ${lackingSubsec === 1 ? "that file" : "those files"}.`), plan.duplicates.length > 0 && !readingSubsec && /* @__PURE__ */ React.createElement(Callout, { tone: "error" }, "Template produces duplicate names (add ", "{seq}", " or ", "{letter}", "): ", plan.duplicates.slice(0, 3).join(", "), plan.duplicates.length > 3 ? "…" : ""), plan.needsTempPass && active.length > 0 && /* @__PURE__ */ React.createElement(Callout, { tone: "info" }, "Names overlap the current set — a safe two-pass rename will be used."), active.length > 0 && /* @__PURE__ */ React.createElement("div", { style: {
+	}, t("Delete"))))), /* @__PURE__ */ React.createElement(Section, { title: t("Preview ({count} to rename)", { count: active.length }) }, /* @__PURE__ */ React.createElement(Stack, { gap: 8 }, targets.length === 0 && /* @__PURE__ */ React.createElement(Text, { tone: "muted" }, t("Select one or more photos in the grid.")), plan.unknownTokens.length > 0 && /* @__PURE__ */ React.createElement(Callout, { tone: "warning" }, t("Unknown tokens: {tokens} — resolved to nothing.", {
+		count: plan.unknownTokens.length,
+		tokens: plan.unknownTokens.map((token) => `{${token}}`).join(", ")
+	})), showReadingSubsec && /* @__PURE__ */ React.createElement(Text, { tone: "muted" }, /* @__PURE__ */ React.createElement(LoadingDots, { label: t("Reading subsecond timestamps") })), lackingSubsec > 0 && /* @__PURE__ */ React.createElement(Text, { tone: "muted" }, lackingSubsec === subsecCandidates.length ? t("None of the selected files have a subsecond capture time — {subsec} resolves to nothing.") : t("{count} of {total} selected files have no subsecond capture time — {subsec} resolves to nothing for those files.", {
+		count: lackingSubsec,
+		total: subsecCandidates.length
+	})), plan.duplicates.length > 0 && !readingSubsec && /* @__PURE__ */ React.createElement(Callout, { tone: "error" }, t("Template produces duplicate names (add {seq} or {letter}): {names}", { names: plan.duplicates.slice(0, 3).join(", ") + (plan.duplicates.length > 3 ? "…" : "") })), plan.needsTempPass && active.length > 0 && /* @__PURE__ */ React.createElement(Callout, { tone: "info" }, t("Names overlap the current set — a safe two-pass rename will be used.")), active.length > 0 && /* @__PURE__ */ React.createElement("div", { style: {
 		display: "flex",
 		flexDirection: "column",
 		rowGap: 4
@@ -2764,12 +2800,15 @@ function RenameTab() {
 		...layout === "stacked" ? { flexBasis: "100%" } : {},
 		minWidth: 0,
 		overflowWrap: "break-word"
-	} }, /* @__PURE__ */ React.createElement(Text, null, it.newName)))), active.length > PREVIEW_LIMIT && /* @__PURE__ */ React.createElement(Text, { tone: "muted" }, "…and ", active.length - PREVIEW_LIMIT, " more")), skipped.length > 0 && /* @__PURE__ */ React.createElement(Text, { tone: "muted" }, skipped.length, " skipped: ", skipped.slice(0, 3).map((s) => `${s.oldName} (${s.skip})`).join("; "), skipped.length > 3 ? "…" : ""))), /* @__PURE__ */ React.createElement(Button, {
+	} }, /* @__PURE__ */ React.createElement(Text, null, it.newName)))), active.length > PREVIEW_LIMIT && /* @__PURE__ */ React.createElement(Text, { tone: "muted" }, t("…and {count} more", { count: active.length - PREVIEW_LIMIT }))), skipped.length > 0 && /* @__PURE__ */ React.createElement(Text, { tone: "muted" }, t("{count} skipped: {files}", {
+		count: skipped.length,
+		files: skipped.slice(0, 3).map((s) => `${s.oldName} (${s.skip})`).join("; ") + (skipped.length > 3 ? "…" : "")
+	})))), /* @__PURE__ */ React.createElement(Button, {
 		variant: "primary",
 		full: true,
 		disabled: !canApply,
 		onClick: run
-	}, applying ? "Renaming…" : active.length === 0 ? "Rename files" : `Rename ${active.length} file${active.length === 1 ? "" : "s"}`));
+	}, applying ? t("Renaming…") : active.length === 0 ? t("Rename files") : t("Rename {count} files", { count: active.length })));
 }
 
 //#endregion
@@ -2857,6 +2896,7 @@ const TOKENS_TIP = "Text fields take the rename tokens, filled in for each photo
 function MetadataTab() {
 	const { Button, TextInput, TextArea, NumberInput, SegmentedControl, Select, Section, Field, Row, Stack, LoadingDots, Toggle, Text, Callout } = ui;
 	const targets = api.catalog.useTargetPhotos();
+	const t = api.i18n.useT();
 	const single = targets.length === 1;
 	const firstId = targets[0]?.id;
 	const [values, setValues] = React.useState(emptyForm);
@@ -2949,7 +2989,7 @@ function MetadataTab() {
 				const rows = readAllTags(new Uint8Array(await file.slice(0, READ_LIMIT).arrayBuffer()));
 				if (!cancelled) setDump(rows);
 			} catch (e) {
-				if (!cancelled) setDumpErr(e instanceof Error ? e.message : "Could not read metadata");
+				if (!cancelled) setDumpErr(e instanceof Error ? e.message : api.i18n.t("Could not read metadata"));
 			}
 		})();
 		return () => {
@@ -2962,7 +3002,7 @@ function MetadataTab() {
 		setTemplates(next);
 		api.settings.set(TEMPLATES_KEY, next);
 	};
-	const savedTemplate = templates.find((t) => t.name.toLowerCase() === templateName.trim().toLowerCase());
+	const savedTemplate = templates.find((tpl) => tpl.name.toLowerCase() === templateName.trim().toLowerCase());
 	const saveTemplate = () => {
 		const tpl = templateFromForm(templateName, values, touched);
 		if (tpl.name) storeTemplates(upsertTemplate(templates, tpl));
@@ -2972,7 +3012,7 @@ function MetadataTab() {
 		setTemplateName("");
 	};
 	const loadTemplate = (name) => {
-		const tpl = templates.find((t) => t.name === name);
+		const tpl = templates.find((saved) => saved.name === name);
 		if (!tpl) return;
 		const next = applyTemplate(values, touched, tpl);
 		setValues(next.values);
@@ -3009,13 +3049,13 @@ function MetadataTab() {
 	const dateOp = buildDateOp();
 	const nothing = Object.keys(edits).length === 0 && dateOp.kind === "none";
 	const dateError = dateMode === "set" ? dateInputError(dateSet) : null;
-	const shiftErrors = dateMode === "shift" ? rangeErrors([[SHIFT_HOURS, shiftH], [SHIFT_MINUTES, shiftM]]) : [];
-	const gpsErrors = gpsOn ? rangeErrors([[LATITUDE, lat], [LONGITUDE, lon]]) : [];
+	const shiftErrors = dateMode === "shift" ? rangeErrors([[SHIFT_HOURS, shiftH], [SHIFT_MINUTES, shiftM]], t) : [];
+	const gpsErrors = gpsOn ? rangeErrors([[LATITUDE, lat], [LONGITUDE, lon]], t) : [];
 	const canApply = targets.length > 0 && !nothing && !dateError && !shiftErrors.length && !gpsErrors.length && !applying;
 	const run = async () => {
 		setApplying(true);
 		const notice = ui.notify({
-			message: "Writing metadata",
+			message: t("Writing metadata"),
 			progress: 0
 		});
 		try {
@@ -3024,12 +3064,25 @@ function MetadataTab() {
 			const sidecar = results.filter((r) => r.ok && r.mode === "sidecar").length;
 			const unchanged = results.filter((r) => r.ok && r.mode === "unchanged");
 			const failed = results.filter((r) => !r.ok);
-			const fellBack = results.some((r) => r.mode === "sidecar" && r.reason?.startsWith("In-place"));
-			const written = [inPlace ? `${inPlace} in place` : "", sidecar ? `${sidecar} to sidecar` : ""].filter(Boolean);
+			const fellBack = results.some((r) => r.fellBack);
+			const written = [inPlace ? t("{count} in place", { count: inPlace }) : "", sidecar ? t("{count} to sidecar", { count: sidecar }) : ""].filter(Boolean).join(", ");
+			const failures = {
+				written,
+				failed: failed.length,
+				reasons: failed.slice(0, 2).map((f) => f.reason).join("; ")
+			};
+			const sentences = [
+				written ? failed.length ? t("Wrote {written}, {failed} failed: {reasons}", failures) : t("Wrote {written}.", failures) : failed.length ? t("Wrote nothing, {failed} failed: {reasons}", failures) : t("Wrote nothing."),
+				unchanged.length ? t("{count} unchanged: {reasons}.", {
+					count: unchanged.length,
+					reasons: [...new Set(unchanged.map((u) => u.reason))].join("; ")
+				}) : "",
+				fellBack ? t("Some files couldn't be edited in place and got an .xmp sidecar.") : ""
+			];
 			notice.update({
 				progress: null,
-				tone: failed.length || !written.length ? "warning" : "success",
-				message: (written.length ? `Wrote ${written.join(", ")}` : "Wrote nothing") + (failed.length ? `, ${failed.length} failed: ${failed.slice(0, 2).map((f) => f.reason).join("; ")}` : ".") + (unchanged.length ? ` ${unchanged.length} unchanged: ${[...new Set(unchanged.map((u) => u.reason))].join("; ")}.` : "") + (fellBack ? " Some files couldn't be edited in place and got an .xmp sidecar." : "")
+				tone: failed.length || !written ? "warning" : "success",
+				message: sentences.filter(Boolean).join(" ")
 			});
 		} catch (e) {
 			notice.update({
@@ -3042,14 +3095,15 @@ function MetadataTab() {
 			setDumpRev((r) => r + 1);
 		}
 	};
-	const keep = single ? "" : "(leave unchanged)";
-	const iptcTip = `Kept in the .xmp sidecar for every format; the original file is never changed for these. ${TOKENS_TIP}`;
+	const keep = single ? "" : t("(leave unchanged)");
+	const tokensTip = t(TOKENS_TIP);
+	const iptcTip = t("Kept in the .xmp sidecar for every format; the original file is never changed for these. {tokens}", { tokens: tokensTip });
 	const iptcInput = (f) => {
 		if (f.form === "marked") {
-			const options = keep && !touched[f.key] ? COPYRIGHT_STATUS_OPTIONS.map((o) => o.value ? o : {
+			const options = COPYRIGHT_STATUS_OPTIONS.map((o) => ({
 				...o,
-				label: keep
-			}) : COPYRIGHT_STATUS_OPTIONS;
+				label: !o.value && keep && !touched[f.key] ? keep : t(o.label)
+			}));
 			return /* @__PURE__ */ React.createElement(Select, {
 				value: values[f.key],
 				onChange: (v) => setField(f.key, v),
@@ -3091,38 +3145,38 @@ function MetadataTab() {
 	}, []);
 	const groupOptions = IPTC_GROUPS.map((g) => ({
 		value: g.value,
-		title: groupTouched(g.value) ? `${g.label} has edited fields` : void 0,
-		label: groupTouched(g.value) ? /* @__PURE__ */ React.createElement("span", { style: { position: "relative" } }, g.label, /* @__PURE__ */ React.createElement("span", {
+		title: groupTouched(g.value) ? t("{group} has edited fields", { group: t(g.label) }) : void 0,
+		label: groupTouched(g.value) ? /* @__PURE__ */ React.createElement("span", { style: { position: "relative" } }, t(g.label), /* @__PURE__ */ React.createElement("span", {
 			"aria-hidden": true,
 			style: {
 				position: "absolute",
 				left: "100%",
 				whiteSpace: "nowrap"
 			}
-		}, " •")) : g.label
+		}, " •")) : t(g.label)
 	}));
-	return /* @__PURE__ */ React.createElement(Stack, { gap: 12 }, /* @__PURE__ */ React.createElement(Section, { title: targets.length > 1 ? `Edit metadata (${targets.length} photos)` : "Edit metadata" }, /* @__PURE__ */ React.createElement(Stack, { gap: 8 }, targets.length === 0 && /* @__PURE__ */ React.createElement(Text, { tone: "muted" }, "Select one or more photos in the grid."), /* @__PURE__ */ React.createElement(Field, { label: "Creator" }, /* @__PURE__ */ React.createElement(TextInput, {
+	return /* @__PURE__ */ React.createElement(Stack, { gap: 12 }, /* @__PURE__ */ React.createElement(Section, { title: targets.length > 1 ? t("Edit metadata ({count} photos)", { count: targets.length }) : t("Edit metadata") }, /* @__PURE__ */ React.createElement(Stack, { gap: 8 }, targets.length === 0 && /* @__PURE__ */ React.createElement(Text, { tone: "muted" }, t("Select one or more photos in the grid.")), /* @__PURE__ */ React.createElement(Field, { label: t("Creator") }, /* @__PURE__ */ React.createElement(TextInput, {
 		value: values.artist,
 		onChange: (v) => setField("artist", v),
 		placeholder: keep,
-		title: TOKENS_TIP
-	})), /* @__PURE__ */ React.createElement(Field, { label: "Copyright" }, /* @__PURE__ */ React.createElement(TextInput, {
+		title: tokensTip
+	})), /* @__PURE__ */ React.createElement(Field, { label: t("Copyright") }, /* @__PURE__ */ React.createElement(TextInput, {
 		value: values.copyright,
 		onChange: (v) => setField("copyright", v),
 		placeholder: keep,
-		title: TOKENS_TIP
-	})), /* @__PURE__ */ React.createElement(Field, { label: "Caption / description" }, /* @__PURE__ */ React.createElement(TextArea, {
+		title: tokensTip
+	})), /* @__PURE__ */ React.createElement(Field, { label: t("Caption / description") }, /* @__PURE__ */ React.createElement(TextArea, {
 		value: values.description,
 		onChange: (v) => setField("description", v),
 		rows: 2,
 		placeholder: keep,
-		title: TOKENS_TIP
-	})), /* @__PURE__ */ React.createElement(Field, { label: "Keywords" }, /* @__PURE__ */ React.createElement(TextArea, {
+		title: tokensTip
+	})), /* @__PURE__ */ React.createElement(Field, { label: t("Keywords") }, /* @__PURE__ */ React.createElement(TextArea, {
 		value: values.keywords,
 		onChange: (v) => setField("keywords", v),
 		rows: 2,
-		placeholder: single ? "sunset, coast" : keep,
-		title: "Comma-separated. Kept in the catalogue and .xmp sidecars, not written into JPEG or TIFF files."
+		placeholder: single ? t("sunset, coast") : keep,
+		title: t("Comma-separated. Kept in the catalogue and .xmp sidecars, not written into JPEG or TIFF files.")
 	})), /* @__PURE__ */ React.createElement(Field, { label: "IPTC" }, /* @__PURE__ */ React.createElement(Stack, { gap: 8 }, /* @__PURE__ */ React.createElement("div", { style: { position: "relative" } }, groupFits ? /* @__PURE__ */ React.createElement(SegmentedControl, {
 		value: group,
 		onChange: (v) => setGroup(v),
@@ -3132,7 +3186,7 @@ function MetadataTab() {
 		onChange: (v) => setGroup(v),
 		options: IPTC_GROUPS.map((g) => ({
 			value: g.value,
-			label: groupTouched(g.value) ? `${g.label} •` : g.label
+			label: groupTouched(g.value) ? `${t(g.label)} •` : t(g.label)
 		}))
 	}), /* @__PURE__ */ React.createElement("div", {
 		"aria-hidden": true,
@@ -3148,62 +3202,62 @@ function MetadataTab() {
 		onChange: ignoreChange,
 		options: IPTC_GROUPS.map((g) => ({
 			value: g.value,
-			label: g.label
+			label: t(g.label)
 		}))
 	})), /* @__PURE__ */ React.createElement("div", { ref: groupOneRow }, /* @__PURE__ */ React.createElement(SegmentedControl, {
 		value: group,
 		onChange: ignoreChange,
 		options: [{
 			value: group,
-			label: IPTC_GROUPS[0].label
+			label: t(IPTC_GROUPS[0].label)
 		}]
 	})))), IPTC_FIELDS.filter((f) => f.group === group).map((f) => /* @__PURE__ */ React.createElement(Field, {
 		key: f.key,
-		label: f.label
-	}, iptcInput(f))), iptcErr && /* @__PURE__ */ React.createElement(Callout, { tone: "warning" }, iptcErr))), /* @__PURE__ */ React.createElement(Field, { label: "Capture time" }, /* @__PURE__ */ React.createElement(Stack, { gap: 6 }, /* @__PURE__ */ React.createElement(SegmentedControl, {
+		label: t(f.label)
+	}, iptcInput(f))), iptcErr && /* @__PURE__ */ React.createElement(Callout, { tone: "warning" }, iptcErr))), /* @__PURE__ */ React.createElement(Field, { label: t("Capture time") }, /* @__PURE__ */ React.createElement(Stack, { gap: 6 }, /* @__PURE__ */ React.createElement(SegmentedControl, {
 		value: dateMode,
 		onChange: (v) => setDateMode(v),
 		options: [
 			{
 				value: "none",
-				label: "Leave"
+				label: t("Leave")
 			},
 			{
 				value: "set",
-				label: "Set"
+				label: t("Set")
 			},
 			{
 				value: "shift",
-				label: "Shift"
+				label: t("Shift")
 			}
 		]
 	}), dateMode === "set" && /* @__PURE__ */ React.createElement(TextInput, {
 		value: dateSet,
 		onChange: setDateSet,
-		placeholder: "YYYY:MM:DD HH:MM:SS"
-	}), dateError && /* @__PURE__ */ React.createElement(Callout, { tone: "error" }, dateError), dateMode === "shift" && /* @__PURE__ */ React.createElement(SegmentedControl, {
+		placeholder: t("YYYY:MM:DD HH:MM:SS")
+	}), dateError && /* @__PURE__ */ React.createElement(Callout, { tone: "error" }, t(dateError)), dateMode === "shift" && /* @__PURE__ */ React.createElement(SegmentedControl, {
 		value: shiftDir,
 		onChange: (v) => setShiftDir(v),
 		options: [{
 			value: "earlier",
-			label: "Earlier",
-			title: "Move each photo's time back, for a camera clock that runs fast"
+			label: t("Earlier"),
+			title: t("Move each photo's time back, for a camera clock that runs fast")
 		}, {
 			value: "later",
-			label: "Later",
-			title: "Move each photo's time forward, for a camera clock that runs slow"
+			label: t("Later"),
+			title: t("Move each photo's time forward, for a camera clock that runs slow")
 		}]
 	}), dateMode === "shift" && /* @__PURE__ */ React.createElement(Row, {
 		gap: 10,
 		wrap: true
-	}, /* @__PURE__ */ React.createElement(Field, { label: SHIFT_HOURS.label }, /* @__PURE__ */ React.createElement(NumberInput, {
+	}, /* @__PURE__ */ React.createElement(Field, { label: t(SHIFT_HOURS.label) }, /* @__PURE__ */ React.createElement(NumberInput, {
 		value: shiftH,
 		onChange: setShiftH,
 		min: SHIFT_HOURS.min,
 		max: SHIFT_HOURS.max,
 		step: 1,
 		width: "64px"
-	})), /* @__PURE__ */ React.createElement(Field, { label: SHIFT_MINUTES.label }, /* @__PURE__ */ React.createElement(NumberInput, {
+	})), /* @__PURE__ */ React.createElement(Field, { label: t(SHIFT_MINUTES.label) }, /* @__PURE__ */ React.createElement(NumberInput, {
 		value: shiftM,
 		onChange: setShiftM,
 		min: SHIFT_MINUTES.min,
@@ -3216,11 +3270,11 @@ function MetadataTab() {
 	}, e)))), /* @__PURE__ */ React.createElement(Field, { label: "GPS" }, /* @__PURE__ */ React.createElement(Stack, { gap: 6 }, /* @__PURE__ */ React.createElement(Toggle, {
 		checked: gpsOn,
 		onChange: setGpsOn,
-		label: "Set coordinates"
+		label: t("Set coordinates")
 	}), gpsOn && /* @__PURE__ */ React.createElement(Row, {
 		gap: 10,
 		wrap: true
-	}, /* @__PURE__ */ React.createElement(Field, { label: LATITUDE.label }, /* @__PURE__ */ React.createElement(Row, { gap: 6 }, /* @__PURE__ */ React.createElement(NumberInput, {
+	}, /* @__PURE__ */ React.createElement(Field, { label: t(LATITUDE.label) }, /* @__PURE__ */ React.createElement(Row, { gap: 6 }, /* @__PURE__ */ React.createElement(NumberInput, {
 		value: lat,
 		onChange: setLat,
 		min: LATITUDE.min,
@@ -3233,14 +3287,14 @@ function MetadataTab() {
 		onChange: (v) => setLatHemi(v),
 		options: [{
 			value: "N",
-			label: "N",
-			title: "North"
+			label: t("N"),
+			title: t("North")
 		}, {
 			value: "S",
-			label: "S",
-			title: "South"
+			label: t("S"),
+			title: t("South")
 		}]
-	}))), /* @__PURE__ */ React.createElement(Field, { label: LONGITUDE.label }, /* @__PURE__ */ React.createElement(Row, { gap: 6 }, /* @__PURE__ */ React.createElement(NumberInput, {
+	}))), /* @__PURE__ */ React.createElement(Field, { label: t(LONGITUDE.label) }, /* @__PURE__ */ React.createElement(Row, { gap: 6 }, /* @__PURE__ */ React.createElement(NumberInput, {
 		value: lon,
 		onChange: setLon,
 		min: LONGITUDE.min,
@@ -3253,12 +3307,12 @@ function MetadataTab() {
 		onChange: (v) => setLonHemi(v),
 		options: [{
 			value: "E",
-			label: "E",
-			title: "East"
+			label: t("E"),
+			title: t("East")
 		}, {
 			value: "W",
-			label: "W",
-			title: "West"
+			label: t("W"),
+			title: t("West")
 		}]
 	})))), gpsErrors.map((e) => /* @__PURE__ */ React.createElement(Callout, {
 		key: e,
@@ -3268,31 +3322,31 @@ function MetadataTab() {
 		full: true,
 		disabled: !canApply,
 		onClick: run,
-		title: targets.length > 1 ? "Only the fields you change are written. Empty a field to clear it." : void 0
-	}, applying ? "Writing…" : `Apply to ${targets.length || ""} photo${targets.length === 1 ? "" : "s"}`))), /* @__PURE__ */ React.createElement(Section, { title: "Templates" }, /* @__PURE__ */ React.createElement(Stack, { gap: 6 }, /* @__PURE__ */ React.createElement(Select, {
+		title: targets.length > 1 ? t("Only the fields you change are written. Empty a field to clear it.") : void 0
+	}, applying ? t("Writing…") : targets.length ? t("Apply to {count} photos", { count: targets.length }) : t("Apply to photos")))), /* @__PURE__ */ React.createElement(Section, { title: t("Templates") }, /* @__PURE__ */ React.createElement(Stack, { gap: 6 }, /* @__PURE__ */ React.createElement(Select, {
 		value: "",
 		onChange: loadTemplate,
-		placeholder: templates.length ? "Fill in from a template…" : "No templates yet",
+		placeholder: templates.length ? t("Fill in from a template…") : t("No templates yet"),
 		disabled: templates.length === 0,
-		options: templates.map((t) => ({
-			value: t.name,
-			label: t.name
+		options: templates.map((tpl) => ({
+			value: tpl.name,
+			label: tpl.name
 		})),
-		title: "A template fills in its fields; Apply writes them. Tokens such as {date} stay tokens until then."
+		title: t("A template fills in its fields; Apply writes them. Tokens such as {date} stay tokens until then.")
 	}), /* @__PURE__ */ React.createElement(Row, { gap: 6 }, /* @__PURE__ */ React.createElement("div", { style: { flex: 1 } }, /* @__PURE__ */ React.createElement(TextInput, {
 		value: templateName,
 		onChange: setTemplateName,
-		placeholder: "Template name",
-		title: "Save keeps the fields you filled in or changed under this name."
+		placeholder: t("Template name"),
+		title: t("Save keeps the fields you filled in or changed under this name.")
 	})), /* @__PURE__ */ React.createElement(Button, {
 		size: "sm",
 		onClick: saveTemplate,
 		disabled: !templateName.trim()
-	}, savedTemplate ? "Update" : "Save"), savedTemplate && /* @__PURE__ */ React.createElement(Button, {
+	}, savedTemplate ? t("Update") : t("Save")), savedTemplate && /* @__PURE__ */ React.createElement(Button, {
 		size: "sm",
 		variant: "danger",
 		onClick: deleteTemplate
-	}, "Delete")))), /* @__PURE__ */ React.createElement(Section, { title: single ? "Inspector" : "Inspector (first selected)" }, targets.length === 0 && /* @__PURE__ */ React.createElement(Text, { tone: "muted" }, "Nothing selected."), targets.length > 0 && dumpErr && /* @__PURE__ */ React.createElement(Callout, { tone: "warning" }, dumpErr), showReading && /* @__PURE__ */ React.createElement(Text, { tone: "muted" }, /* @__PURE__ */ React.createElement(LoadingDots, { label: "Reading" })), dump !== null && dump.length === 0 && /* @__PURE__ */ React.createElement(Text, { tone: "muted" }, "No EXIF metadata found in this file."), dump !== null && dump.length > 0 && /* @__PURE__ */ React.createElement(TagDump, { rows: dump })));
+	}, t("Delete"))))), /* @__PURE__ */ React.createElement(Section, { title: single ? t("Inspector") : t("Inspector (first selected)") }, targets.length === 0 && /* @__PURE__ */ React.createElement(Text, { tone: "muted" }, t("Nothing selected.")), targets.length > 0 && dumpErr && /* @__PURE__ */ React.createElement(Callout, { tone: "warning" }, dumpErr), showReading && /* @__PURE__ */ React.createElement(Text, { tone: "muted" }, /* @__PURE__ */ React.createElement(LoadingDots, { label: t("Reading") })), dump !== null && dump.length === 0 && /* @__PURE__ */ React.createElement(Text, { tone: "muted" }, t("No EXIF metadata found in this file.")), dump !== null && dump.length > 0 && /* @__PURE__ */ React.createElement(TagDump, { rows: dump })));
 }
 /** A tag name's words, split where its capitals start one, so a long name can
 *  wrap between words: an acronym and trailing digits stay with their word. */
@@ -3371,6 +3425,7 @@ function requestTab(tab) {
 function ToolsPanel() {
 	const { SegmentedControl, Stack } = ui;
 	const [tab, setTab] = React.useState("rename");
+	const t = api.i18n.useT();
 	React.useEffect(() => {
 		const apply = () => {
 			if (pendingTab) {
@@ -3389,10 +3444,10 @@ function ToolsPanel() {
 		onChange: (v) => setTab(v),
 		options: [{
 			value: "rename",
-			label: "Rename"
+			label: t("Rename")
 		}, {
 			value: "metadata",
-			label: "Metadata"
+			label: t("Metadata")
 		}]
 	}), tab === "rename" ? /* @__PURE__ */ React.createElement(RenameTab, null) : /* @__PURE__ */ React.createElement(MetadataTab, null)));
 }
@@ -3467,13 +3522,13 @@ function activate(api) {
 	};
 	api.registerGridMenuItem({
 		id: `${ID}.rename`,
-		label: (ids) => ids.length > 1 ? `Batch rename… (${ids.length})` : "Rename with template…",
+		label: (ids) => ids.length > 1 ? api.i18n.t("Batch rename… ({count})", { count: ids.length }) : api.i18n.t("Rename with template…"),
 		order: 10,
 		onClick: () => open("rename")
 	});
 	api.registerGridMenuItem({
 		id: `${ID}.metadata`,
-		label: (ids) => ids.length > 1 ? `Edit metadata… (${ids.length})` : "Edit metadata…",
+		label: (ids) => ids.length > 1 ? api.i18n.t("Edit metadata… ({count})", { count: ids.length }) : api.i18n.t("Edit metadata…"),
 		order: 11,
 		onClick: () => open("metadata")
 	});

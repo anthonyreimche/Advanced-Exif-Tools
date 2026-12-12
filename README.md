@@ -155,10 +155,14 @@ exported JPEGs carry creator, copyright, caption, keywords (unless *Include
 keywords* is off) and the IPTC fields, as both an XMP packet and IPTC-IIM, the
 forms picture desks and wire services read. Other formats export unchanged.
 
+## Languages
+
+From 1.5.0, on Safelight 3.2.11 or newer, the panel, its grid-menu items and Preferences ▸ Advanced EXIF Tools follow Safelight's language: English, French, German, Simplified Chinese and Traditional Chinese. The translations are in `locales/`, keyed by the English text. Tag names in the inspector, rename tokens and the IPTC metadata settings in the Export panel stay in English.
+
 ## Install
 
 Install from the in-app **Extensions** store, or clone this repo into
-`userData/plugins/`. Requires **Safelight 3.2.9+**.
+`userData/plugins/`. Requires **Safelight 3.2.11+**.
 
 ## Build
 

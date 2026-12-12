@@ -1,0 +1,22 @@
+{
+  "{count} .xmp sidecars kept the old name: {reasons}.": {
+    "one": "{count} .xmp sidecar kept the old name: {reasons}.",
+    "other": "{count} .xmp sidecars kept the old name: {reasons}."
+  },
+  "Unknown tokens: {tokens} — resolved to nothing.": {
+    "one": "Unknown token: {tokens} — resolved to nothing.",
+    "other": "Unknown tokens: {tokens} — resolved to nothing."
+  },
+  "{count} of {total} selected files have no subsecond capture time — {subsec} resolves to nothing for those files.": {
+    "one": "{count} of {total} selected files have no subsecond capture time — {subsec} resolves to nothing for that file.",
+    "other": "{count} of {total} selected files have no subsecond capture time — {subsec} resolves to nothing for those files."
+  },
+  "Rename {count} files": {
+    "one": "Rename {count} file",
+    "other": "Rename {count} files"
+  },
+  "Apply to {count} photos": {
+    "one": "Apply to {count} photo",
+    "other": "Apply to {count} photos"
+  }
+}

@@ -31,14 +31,16 @@ export function activate(api: SafelightAPI): void {
 
   api.registerGridMenuItem({
     id: `${ID}.rename`,
-    label: (ids) => (ids.length > 1 ? `Batch rename… (${ids.length})` : "Rename with template…"),
+    // A label worked out per menu isn't one Safelight can look up, so it is
+    // translated here.
+    label: (ids) => (ids.length > 1 ? api.i18n.t("Batch rename… ({count})", { count: ids.length }) : api.i18n.t("Rename with template…")),
     order: 10,
     onClick: () => open("rename"),
   });
 
   api.registerGridMenuItem({
     id: `${ID}.metadata`,
-    label: (ids) => (ids.length > 1 ? `Edit metadata… (${ids.length})` : "Edit metadata…"),
+    label: (ids) => (ids.length > 1 ? api.i18n.t("Edit metadata… ({count})", { count: ids.length }) : api.i18n.t("Edit metadata…")),
     order: 11,
     onClick: () => open("metadata"),
   });

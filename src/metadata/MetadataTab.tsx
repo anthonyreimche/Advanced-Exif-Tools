@@ -41,6 +41,7 @@ const TOKENS_TIP = "Text fields take the rename tokens, filled in for each photo
 export function MetadataTab(): React.ReactElement {
   const { Button, TextInput, TextArea, NumberInput, SegmentedControl, Select, Section, Field, Row, Stack, LoadingDots, Toggle, Text, Callout } = ui;
   const targets = api.catalog.useTargetPhotos();
+  const t = api.i18n.useT();
   const single = targets.length === 1;
   const firstId = targets[0]?.id;
 
@@ -150,7 +151,7 @@ export function MetadataTab(): React.ReactElement {
         const rows = readAllTags(buf);
         if (!cancelled) setDump(rows);
       } catch (e) {
-        if (!cancelled) setDumpErr(e instanceof Error ? e.message : "Could not read metadata");
+        if (!cancelled) setDumpErr(e instanceof Error ? e.message : api.i18n.t("Could not read metadata"));
       }
     })();
     return () => {
@@ -165,7 +166,7 @@ export function MetadataTab(): React.ReactElement {
     setTemplates(next);
     api.settings.set(TEMPLATES_KEY, next);
   };
-  const savedTemplate = templates.find((t) => t.name.toLowerCase() === templateName.trim().toLowerCase());
+  const savedTemplate = templates.find((tpl) => tpl.name.toLowerCase() === templateName.trim().toLowerCase());
   const saveTemplate = () => {
     const tpl = templateFromForm(templateName, values, touched);
     if (tpl.name) storeTemplates(upsertTemplate(templates, tpl));
@@ -175,7 +176,7 @@ export function MetadataTab(): React.ReactElement {
     setTemplateName("");
   };
   const loadTemplate = (name: string) => {
-    const tpl = templates.find((t) => t.name === name);
+    const tpl = templates.find((saved) => saved.name === name);
     if (!tpl) return;
     const next = applyTemplate(values, touched, tpl);
     setValues(next.values);
@@ -209,13 +210,13 @@ export function MetadataTab(): React.ReactElement {
   const dateOp = buildDateOp();
   const nothing = Object.keys(edits).length === 0 && dateOp.kind === "none";
   const dateError = dateMode === "set" ? dateInputError(dateSet) : null;
-  const shiftErrors = dateMode === "shift" ? rangeErrors([[SHIFT_HOURS, shiftH], [SHIFT_MINUTES, shiftM]]) : [];
-  const gpsErrors = gpsOn ? rangeErrors([[LATITUDE, lat], [LONGITUDE, lon]]) : [];
+  const shiftErrors = dateMode === "shift" ? rangeErrors([[SHIFT_HOURS, shiftH], [SHIFT_MINUTES, shiftM]], t) : [];
+  const gpsErrors = gpsOn ? rangeErrors([[LATITUDE, lat], [LONGITUDE, lon]], t) : [];
   const canApply = targets.length > 0 && !nothing && !dateError && !shiftErrors.length && !gpsErrors.length && !applying;
 
   const run = async () => {
     setApplying(true);
-    const notice = ui.notify({ message: "Writing metadata", progress: 0 });
+    const notice = ui.notify({ message: t("Writing metadata"), progress: 0 });
     try {
       const results = await applyMetadata(targets, buildEdits(), buildDateOp(), (p) =>
         notice.update({ progress: p.total ? p.done / p.total : 0 }),
@@ -224,16 +225,29 @@ export function MetadataTab(): React.ReactElement {
       const sidecar = results.filter((r) => r.ok && r.mode === "sidecar").length;
       const unchanged = results.filter((r) => r.ok && r.mode === "unchanged");
       const failed = results.filter((r) => !r.ok);
-      const fellBack = results.some((r) => r.mode === "sidecar" && r.reason?.startsWith("In-place"));
-      const written = [inPlace ? `${inPlace} in place` : "", sidecar ? `${sidecar} to sidecar` : ""].filter(Boolean);
+      const fellBack = results.some((r) => r.fellBack);
+      const written = [inPlace ? t("{count} in place", { count: inPlace }) : "", sidecar ? t("{count} to sidecar", { count: sidecar }) : ""]
+        .filter(Boolean)
+        .join(", ");
+      const failures = { written, failed: failed.length, reasons: failed.slice(0, 2).map((f) => f.reason).join("; ") };
+      const wrote = written
+        ? failed.length
+          ? t("Wrote {written}, {failed} failed: {reasons}", failures)
+          : t("Wrote {written}.", failures)
+        : failed.length
+          ? t("Wrote nothing, {failed} failed: {reasons}", failures)
+          : t("Wrote nothing.");
+      const sentences = [
+        wrote,
+        unchanged.length
+          ? t("{count} unchanged: {reasons}.", { count: unchanged.length, reasons: [...new Set(unchanged.map((u) => u.reason))].join("; ") })
+          : "",
+        fellBack ? t("Some files couldn't be edited in place and got an .xmp sidecar.") : "",
+      ];
       notice.update({
         progress: null,
-        tone: failed.length || !written.length ? "warning" : "success",
-        message:
-          (written.length ? `Wrote ${written.join(", ")}` : "Wrote nothing") +
-          (failed.length ? `, ${failed.length} failed: ${failed.slice(0, 2).map((f) => f.reason).join("; ")}` : ".") +
-          (unchanged.length ? ` ${unchanged.length} unchanged: ${[...new Set(unchanged.map((u) => u.reason))].join("; ")}.` : "") +
-          (fellBack ? " Some files couldn't be edited in place and got an .xmp sidecar." : ""),
+        tone: failed.length || !written ? "warning" : "success",
+        message: sentences.filter(Boolean).join(" "),
       });
     } catch (e) {
       notice.update({ progress: null, tone: "error", message: e instanceof Error ? e.message : String(e) });
@@ -243,14 +257,13 @@ export function MetadataTab(): React.ReactElement {
     }
   };
 
-  const keep = single ? "" : "(leave unchanged)";
+  const keep = single ? "" : t("(leave unchanged)");
+  const tokensTip = t(TOKENS_TIP);
 
-  const iptcTip = `Kept in the .xmp sidecar for every format; the original file is never changed for these. ${TOKENS_TIP}`;
+  const iptcTip = t("Kept in the .xmp sidecar for every format; the original file is never changed for these. {tokens}", { tokens: tokensTip });
   const iptcInput = (f: IptcFieldDef) => {
     if (f.form === "marked") {
-      const options = keep && !touched[f.key]
-        ? COPYRIGHT_STATUS_OPTIONS.map((o) => (o.value ? o : { ...o, label: keep }))
-        : COPYRIGHT_STATUS_OPTIONS;
+      const options = COPYRIGHT_STATUS_OPTIONS.map((o) => ({ ...o, label: !o.value && keep && !touched[f.key] ? keep : t(o.label) }));
       return <Select value={values[f.key]} onChange={(v) => setField(f.key, v)} options={options} title={iptcTip} />;
     }
     return f.multiline ? (
@@ -285,37 +298,37 @@ export function MetadataTab(): React.ReactElement {
   }, []);
   const groupOptions = IPTC_GROUPS.map((g) => ({
     value: g.value,
-    title: groupTouched(g.value) ? `${g.label} has edited fields` : undefined,
+    title: groupTouched(g.value) ? t("{group} has edited fields", { group: t(g.label) }) : undefined,
     label: groupTouched(g.value) ? (
       <span style={{ position: "relative" }}>
-        {g.label}
+        {t(g.label)}
         <span aria-hidden={true} style={{ position: "absolute", left: "100%", whiteSpace: "nowrap" }}>{"\u2009•"}</span>
       </span>
-    ) : g.label,
+    ) : t(g.label),
   }));
 
   return (
     <Stack gap={12}>
-      <Section title={targets.length > 1 ? `Edit metadata (${targets.length} photos)` : "Edit metadata"}>
+      <Section title={targets.length > 1 ? t("Edit metadata ({count} photos)", { count: targets.length }) : t("Edit metadata")}>
         <Stack gap={8}>
-          {targets.length === 0 && <Text tone="muted">Select one or more photos in the grid.</Text>}
+          {targets.length === 0 && <Text tone="muted">{t("Select one or more photos in the grid.")}</Text>}
 
-          <Field label="Creator">
-            <TextInput value={values.artist} onChange={(v) => setField("artist", v)} placeholder={keep} title={TOKENS_TIP} />
+          <Field label={t("Creator")}>
+            <TextInput value={values.artist} onChange={(v) => setField("artist", v)} placeholder={keep} title={tokensTip} />
           </Field>
-          <Field label="Copyright">
-            <TextInput value={values.copyright} onChange={(v) => setField("copyright", v)} placeholder={keep} title={TOKENS_TIP} />
+          <Field label={t("Copyright")}>
+            <TextInput value={values.copyright} onChange={(v) => setField("copyright", v)} placeholder={keep} title={tokensTip} />
           </Field>
-          <Field label="Caption / description">
-            <TextArea value={values.description} onChange={(v) => setField("description", v)} rows={2} placeholder={keep} title={TOKENS_TIP} />
+          <Field label={t("Caption / description")}>
+            <TextArea value={values.description} onChange={(v) => setField("description", v)} rows={2} placeholder={keep} title={tokensTip} />
           </Field>
-          <Field label="Keywords">
+          <Field label={t("Keywords")}>
             <TextArea
               value={values.keywords}
               onChange={(v) => setField("keywords", v)}
               rows={2}
-              placeholder={single ? "sunset, coast" : keep}
-              title="Comma-separated. Kept in the catalogue and .xmp sidecars, not written into JPEG or TIFF files."
+              placeholder={single ? t("sunset, coast") : keep}
+              title={t("Comma-separated. Kept in the catalogue and .xmp sidecars, not written into JPEG or TIFF files.")}
             />
           </Field>
 
@@ -328,54 +341,54 @@ export function MetadataTab(): React.ReactElement {
                   <Select
                     value={group}
                     onChange={(v) => setGroup(v as IptcGroup)}
-                    options={IPTC_GROUPS.map((g) => ({ value: g.value, label: groupTouched(g.value) ? `${g.label} •` : g.label }))}
+                    options={IPTC_GROUPS.map((g) => ({ value: g.value, label: groupTouched(g.value) ? `${t(g.label)} •` : t(g.label) }))}
                   />
                 )}
                 <div aria-hidden={true} style={{ position: "absolute", inset: 0, overflow: "hidden", visibility: "hidden", pointerEvents: "none" }}>
                   <div ref={groupMeasure}>
-                    <SegmentedControl value={group} onChange={ignoreChange} options={IPTC_GROUPS.map((g) => ({ value: g.value, label: g.label }))} />
+                    <SegmentedControl value={group} onChange={ignoreChange} options={IPTC_GROUPS.map((g) => ({ value: g.value, label: t(g.label) }))} />
                   </div>
                   <div ref={groupOneRow}>
-                    <SegmentedControl value={group} onChange={ignoreChange} options={[{ value: group, label: IPTC_GROUPS[0].label }]} />
+                    <SegmentedControl value={group} onChange={ignoreChange} options={[{ value: group, label: t(IPTC_GROUPS[0].label) }]} />
                   </div>
                 </div>
               </div>
               {IPTC_FIELDS.filter((f) => f.group === group).map((f) => (
-                <Field key={f.key} label={f.label}>{iptcInput(f)}</Field>
+                <Field key={f.key} label={t(f.label)}>{iptcInput(f)}</Field>
               ))}
               {iptcErr && <Callout tone="warning">{iptcErr}</Callout>}
             </Stack>
           </Field>
 
-          <Field label="Capture time">
+          <Field label={t("Capture time")}>
             <Stack gap={6}>
               <SegmentedControl
                 value={dateMode}
                 onChange={(v) => setDateMode(v as DateMode)}
                 options={[
-                  { value: "none", label: "Leave" },
-                  { value: "set", label: "Set" },
-                  { value: "shift", label: "Shift" },
+                  { value: "none", label: t("Leave") },
+                  { value: "set", label: t("Set") },
+                  { value: "shift", label: t("Shift") },
                 ]}
               />
               {dateMode === "set" && (
-                <TextInput value={dateSet} onChange={setDateSet} placeholder="YYYY:MM:DD HH:MM:SS" />
+                <TextInput value={dateSet} onChange={setDateSet} placeholder={t("YYYY:MM:DD HH:MM:SS")} />
               )}
-              {dateError && <Callout tone="error">{dateError}</Callout>}
+              {dateError && <Callout tone="error">{t(dateError)}</Callout>}
               {dateMode === "shift" && (
                 <SegmentedControl
                   value={shiftDir}
                   onChange={(v) => setShiftDir(v as ShiftDirection)}
                   options={[
-                    { value: "earlier", label: "Earlier", title: "Move each photo's time back, for a camera clock that runs fast" },
-                    { value: "later", label: "Later", title: "Move each photo's time forward, for a camera clock that runs slow" },
+                    { value: "earlier", label: t("Earlier"), title: t("Move each photo's time back, for a camera clock that runs fast") },
+                    { value: "later", label: t("Later"), title: t("Move each photo's time forward, for a camera clock that runs slow") },
                   ]}
                 />
               )}
               {dateMode === "shift" && (
                 <Row gap={10} wrap>
-                  <Field label={SHIFT_HOURS.label}><NumberInput value={shiftH} onChange={setShiftH} min={SHIFT_HOURS.min} max={SHIFT_HOURS.max} step={1} width="64px" /></Field>
-                  <Field label={SHIFT_MINUTES.label}><NumberInput value={shiftM} onChange={setShiftM} min={SHIFT_MINUTES.min} max={SHIFT_MINUTES.max} step={1} width="64px" /></Field>
+                  <Field label={t(SHIFT_HOURS.label)}><NumberInput value={shiftH} onChange={setShiftH} min={SHIFT_HOURS.min} max={SHIFT_HOURS.max} step={1} width="64px" /></Field>
+                  <Field label={t(SHIFT_MINUTES.label)}><NumberInput value={shiftM} onChange={setShiftM} min={SHIFT_MINUTES.min} max={SHIFT_MINUTES.max} step={1} width="64px" /></Field>
                 </Row>
               )}
               {shiftErrors.map((e) => <Callout key={e} tone="error">{e}</Callout>)}
@@ -384,28 +397,28 @@ export function MetadataTab(): React.ReactElement {
 
           <Field label="GPS">
             <Stack gap={6}>
-              <Toggle checked={gpsOn} onChange={setGpsOn} label="Set coordinates" />
+              <Toggle checked={gpsOn} onChange={setGpsOn} label={t("Set coordinates")} />
               {gpsOn && (
                 <Row gap={10} wrap>
-                  <Field label={LATITUDE.label}>
+                  <Field label={t(LATITUDE.label)}>
                     <Row gap={6}>
                       <NumberInput value={lat} onChange={setLat} min={LATITUDE.min} max={LATITUDE.max} step={0.0001} width="100px" />
                       <SegmentedControl
                         size="sm"
                         value={latHemi}
                         onChange={(v) => setLatHemi(v as LatHemisphere)}
-                        options={[{ value: "N", label: "N", title: "North" }, { value: "S", label: "S", title: "South" }]}
+                        options={[{ value: "N", label: t("N"), title: t("North") }, { value: "S", label: t("S"), title: t("South") }]}
                       />
                     </Row>
                   </Field>
-                  <Field label={LONGITUDE.label}>
+                  <Field label={t(LONGITUDE.label)}>
                     <Row gap={6}>
                       <NumberInput value={lon} onChange={setLon} min={LONGITUDE.min} max={LONGITUDE.max} step={0.0001} width="100px" />
                       <SegmentedControl
                         size="sm"
                         value={lonHemi}
                         onChange={(v) => setLonHemi(v as LonHemisphere)}
-                        options={[{ value: "E", label: "E", title: "East" }, { value: "W", label: "W", title: "West" }]}
+                        options={[{ value: "E", label: t("E"), title: t("East") }, { value: "W", label: t("W"), title: t("West") }]}
                       />
                     </Row>
                   </Field>
@@ -415,46 +428,46 @@ export function MetadataTab(): React.ReactElement {
             </Stack>
           </Field>
 
-          <Button variant="primary" full disabled={!canApply} onClick={run} title={targets.length > 1 ? "Only the fields you change are written. Empty a field to clear it." : undefined}>
-            {applying ? "Writing…" : `Apply to ${targets.length || ""} photo${targets.length === 1 ? "" : "s"}`}
+          <Button variant="primary" full disabled={!canApply} onClick={run} title={targets.length > 1 ? t("Only the fields you change are written. Empty a field to clear it.") : undefined}>
+            {applying ? t("Writing…") : targets.length ? t("Apply to {count} photos", { count: targets.length }) : t("Apply to photos")}
           </Button>
         </Stack>
       </Section>
 
-      <Section title="Templates">
+      <Section title={t("Templates")}>
         <Stack gap={6}>
           <Select
             value=""
             onChange={loadTemplate}
-            placeholder={templates.length ? "Fill in from a template…" : "No templates yet"}
+            placeholder={templates.length ? t("Fill in from a template…") : t("No templates yet")}
             disabled={templates.length === 0}
-            options={templates.map((t) => ({ value: t.name, label: t.name }))}
-            title="A template fills in its fields; Apply writes them. Tokens such as {date} stay tokens until then."
+            options={templates.map((tpl) => ({ value: tpl.name, label: tpl.name }))}
+            title={t("A template fills in its fields; Apply writes them. Tokens such as {date} stay tokens until then.")}
           />
           <Row gap={6}>
             <div style={{ flex: 1 }}>
               <TextInput
                 value={templateName}
                 onChange={setTemplateName}
-                placeholder="Template name"
-                title="Save keeps the fields you filled in or changed under this name."
+                placeholder={t("Template name")}
+                title={t("Save keeps the fields you filled in or changed under this name.")}
               />
             </div>
             <Button size="sm" onClick={saveTemplate} disabled={!templateName.trim()}>
-              {savedTemplate ? "Update" : "Save"}
+              {savedTemplate ? t("Update") : t("Save")}
             </Button>
             {savedTemplate && (
-              <Button size="sm" variant="danger" onClick={deleteTemplate}>Delete</Button>
+              <Button size="sm" variant="danger" onClick={deleteTemplate}>{t("Delete")}</Button>
             )}
           </Row>
         </Stack>
       </Section>
 
-      <Section title={single ? "Inspector" : "Inspector (first selected)"}>
-        {targets.length === 0 && <Text tone="muted">Nothing selected.</Text>}
+      <Section title={single ? t("Inspector") : t("Inspector (first selected)")}>
+        {targets.length === 0 && <Text tone="muted">{t("Nothing selected.")}</Text>}
         {targets.length > 0 && dumpErr && <Callout tone="warning">{dumpErr}</Callout>}
-        {showReading && <Text tone="muted"><LoadingDots label="Reading" /></Text>}
-        {dump !== null && dump.length === 0 && <Text tone="muted">No EXIF metadata found in this file.</Text>}
+        {showReading && <Text tone="muted"><LoadingDots label={t("Reading")} /></Text>}
+        {dump !== null && dump.length === 0 && <Text tone="muted">{t("No EXIF metadata found in this file.")}</Text>}
         {dump !== null && dump.length > 0 && <TagDump rows={dump} />}
       </Section>
     </Stack>

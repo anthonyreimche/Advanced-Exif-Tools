@@ -144,8 +144,8 @@ export function planRename(
       newBase,
       unchanged: newName === photo.filename,
     };
-    if (photo.copyOf) item.skip = "Virtual copy (rename the original)";
-    else if (!newBase) item.skip = "Template produced an empty name";
+    if (photo.copyOf) item.skip = api.i18n.t("Virtual copy (rename the original)");
+    else if (!newBase) item.skip = api.i18n.t("Template produced an empty name");
     return item;
   });
 

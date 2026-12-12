@@ -1,6 +1,6 @@
 {
   "name": "advanced-exif-tools",
-  "version": "1.4.1",
+  "version": "1.5.0",
   "description": "Advanced EXIF Tools — batch rename + metadata editor extension for Safelight.",
   "type": "module",
   "private": true,
